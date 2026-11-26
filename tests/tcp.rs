@@ -9,7 +9,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use port_forward::{Connection, Serving};
+use port_forward::Serving;
+use port_forward::tcp::{self, Connection};
 
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -33,7 +34,7 @@ fn serve(
     let address = listener.local_addr().unwrap();
     (
         address,
-        port_forward::serve(listener, max_connections, each).unwrap(),
+        tcp::serve(listener, max_connections, each).unwrap(),
     )
 }
 

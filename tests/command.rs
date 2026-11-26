@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -63,9 +63,45 @@ fn it_says_where_it_listens_and_what_each_connection_carried() {
     assert!(line().starts_with("2 unreachable: "));
 }
 
+/// The same lines tell of UDP, where a connection is all that one sender
+/// writes: it is joined at the sender's first datagram, and ends once it
+/// has been quiet for the time of the file.
+#[test]
+fn it_says_the_same_of_the_datagrams_of_a_sender() {
+    // A server that sends back each datagram in upper case, and one byte
+    // more.
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = server.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut bytes = [0u8; 16];
+        while let Ok((count, from)) = server.recv_from(&mut bytes) {
+            let mut answer = bytes[..count].to_ascii_uppercase();
+            answer.push(b'!');
+            let _ = server.send_to(&answer, from);
+        }
+    });
+    let file =
+        format!("listen = \"127.0.0.1:0\"\nto = \"{to}\"\nprotocol = \"udp\"\nidle = \"300ms\"\n");
+    let forward = start("datagrams", &file);
+    let line = || forward.line().expect("a line");
+
+    let listening = line();
+    let from = listening.strip_prefix("listening on ").expect("where");
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.connect(from).unwrap();
+    for _ in 0..2 {
+        sender.send(b"ping").unwrap();
+        let mut answer = [0u8; 16];
+        let count = sender.recv(&mut answer).unwrap();
+        assert_eq!(&answer[..count], b"PING!");
+    }
+    assert_eq!(line(), "1 joined");
+    assert_eq!(line(), "1 ended sent 8 received 10");
+}
+
 /// A key that the description does not have, an address that is not one,
-/// and an address that is taken each end the command. It says what is
-/// wrong, and has served nothing.
+/// a key of the other protocol, and an address that is taken each end the
+/// command. It says what is wrong, and has served nothing.
 #[test]
 fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
     let holder = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -78,6 +114,21 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
             "address",
             format!("{free}\nto = \"example.com\"\n"),
             "invalid socket address",
+        ),
+        (
+            "protocol",
+            format!("{free}\n{to}\nprotocol = \"sctp\"\n"),
+            "`sctp`",
+        ),
+        (
+            "quiet",
+            format!("{free}\n{to}\nidle = \"1m\"\n"),
+            "`idle` is for UDP",
+        ),
+        (
+            "connect",
+            format!("{free}\n{to}\nprotocol = \"udp\"\nconnect_limit = \"1s\"\n"),
+            "`connect_limit` is for TCP",
         ),
         (
             "taken",

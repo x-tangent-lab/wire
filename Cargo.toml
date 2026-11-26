@@ -28,6 +28,7 @@ required-features = ["command"]
 [dependencies]
 cli-support = { path = "../cli-support", optional = true }
 humantime-serde = { workspace = true, optional = true }
+libc = { workspace = true }
 rustix = { workspace = true, features = ["event"] }
 serde = { workspace = true, features = ["derive"], optional = true }
 
