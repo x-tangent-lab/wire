@@ -2,8 +2,12 @@
 
 mod copy;
 mod datagram;
+mod stream;
 pub mod tcp;
 pub mod udp;
+pub mod unix;
+
+pub use crate::stream::{Connection, Stream};
 
 use std::io;
 use std::net::Shutdown;

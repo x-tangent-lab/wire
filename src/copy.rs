@@ -1,8 +1,8 @@
 //! Copies bytes both ways between two connections, until both have finished
 //! sending, one of them breaks, or neither has sent anything for too long.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io::ErrorKind;
+use std::net::Shutdown;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,21 +10,20 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
+use crate::stream::carried::Carried;
+
 /// Copies what each connection sends to the other, until both have finished
 /// sending or one of them breaks. With `idle`, it also ends once neither
 /// has sent anything for that long. Returns how many bytes went from
 /// `client` to `destination`, and how many came back.
 pub(crate) fn both_ways(
-    client: &TcpStream,
-    destination: &TcpStream,
+    client: &impl Carried,
+    destination: &impl Carried,
     idle: Option<Duration>,
 ) -> (u64, u64) {
-    // Bytes go on as they come, without waiting for a full packet.
-    let _ = client.set_nodelay(true);
-    let _ = destination.set_nodelay(true);
-    // A side that takes nothing for that long is quiet too.
-    let _ = client.set_write_timeout(idle);
-    let _ = destination.set_write_timeout(idle);
+    // A side that takes nothing for the quiet time is quiet too.
+    client.join(idle);
+    destination.join(idle);
     let quiet = Quiet {
         limit: idle,
         started: Instant::now(),
@@ -65,7 +64,7 @@ impl Quiet {
     /// Waits until `from` has something to read, or has ended. Returns
     /// whether it has: it has not when the connection has been quiet for
     /// too long, whatever the other way carried meanwhile.
-    fn awaits(&self, from: &TcpStream) -> bool {
+    fn awaits(&self, from: &impl Carried) -> bool {
         let Some(limit) = self.limit else {
             // The read that follows waits by itself.
             return true;
@@ -92,20 +91,20 @@ impl Quiet {
 }
 
 /// Copies what `from` sends to `to`, and returns how many bytes that was.
-fn one_way(mut from: &TcpStream, mut to: &TcpStream, quiet: &Quiet) -> u64 {
+fn one_way(from: &impl Carried, to: &impl Carried, quiet: &Quiet) -> u64 {
     let mut buffer = [0u8; 64 * 1024];
     let mut copied = 0;
     while quiet.awaits(from) {
-        match from.read(&mut buffer) {
+        match from.take(&mut buffer) {
             Ok(0) => {
                 // `from` has finished sending, and may still be waiting for
                 // an answer: only this direction ends.
-                let _ = to.shutdown(Shutdown::Write);
+                to.end(Shutdown::Write);
                 return copied;
             }
             Ok(count) => {
                 let arrived = buffer.get(..count).unwrap_or_default();
-                if to.write_all(arrived).is_err() {
+                if to.give(arrived).is_err() {
                     break;
                 }
                 copied += count as u64;
@@ -117,7 +116,7 @@ fn one_way(mut from: &TcpStream, mut to: &TcpStream, quiet: &Quiet) -> u64 {
     }
     // One of the two has broken, or both have been quiet for too long, so
     // the other direction ends too.
-    let _ = from.shutdown(Shutdown::Both);
-    let _ = to.shutdown(Shutdown::Both);
+    from.end(Shutdown::Both);
+    to.end(Shutdown::Both);
     copied
 }
