@@ -9,7 +9,7 @@ description = "Serve a listening socket, and join each connection it accepts to 
 default = ["command"]
 # The `port-forward` command, which carries the connections of one address to
 # another as a TOML file says.
-command = ["dep:described", "dep:humantime-serde", "dep:serde"]
+command = ["dep:cli-support", "dep:humantime-serde", "dep:serde"]
 
 [[bin]]
 name = "port-forward"
@@ -26,7 +26,7 @@ name = "readme"
 required-features = ["command"]
 
 [dependencies]
-described = { path = "../described", optional = true }
+cli-support = { path = "../cli-support", optional = true }
 humantime-serde = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["event"] }
 serde = { workspace = true, features = ["derive"], optional = true }

@@ -40,7 +40,7 @@ fn sixty_four() -> usize {
 }
 
 fn main() -> ExitCode {
-    let failure = match described::file("port-forward", "serve", env::args_os().skip(1)) {
+    let failure = match cli_support::file("port-forward", "serve", env::args_os().skip(1)) {
         Ok(file) => match start(&file) {
             // The connections are carried on other threads, until the
             // command is killed.
@@ -57,7 +57,7 @@ fn main() -> ExitCode {
 
 /// Starts to serve what a file describes, and says where it listens.
 fn start(file: &Path) -> Result<Serving, Box<dyn Error>> {
-    let serve: Serve = described::read(file)?;
+    let serve: Serve = cli_support::read(file)?;
     let Serve { listen, to, .. } = serve;
     let listener = TcpListener::bind(listen).map_err(|error| format!("{listen}: {error}"))?;
     say(&format!("listening on {}", listener.local_addr()?));
