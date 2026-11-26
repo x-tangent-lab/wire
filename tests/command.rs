@@ -18,16 +18,12 @@ fn start(name: &str, text: &str) -> Trial {
     trial::start(command.arg("serve").arg(&file)).unwrap()
 }
 
-/// The command says where it listens, which a file may leave to the system,
-/// then when each connection is joined to the other address, and what it
-/// carried each way when it ends. A connection that finds nothing at the
-/// other address is said too.
-#[test]
-fn it_says_where_it_listens_and_what_each_connection_carried() {
-    // A server that sends back in upper case the first bytes it receives,
-    // and one byte more, so that the two ways carry different amounts.
+/// A TCP server that sends back in upper case the first bytes that its
+/// first connection sends, and one byte more, so that the two ways carry
+/// different amounts. It listens no more once that is done.
+fn shout_once() -> (SocketAddr, thread::JoinHandle<()>) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let to = server.local_addr().unwrap();
+    let address = server.local_addr().unwrap();
     let serving = thread::spawn(move || {
         let (mut connection, _) = server.accept().unwrap();
         let mut bytes = [0u8; 16];
@@ -36,42 +32,62 @@ fn it_says_where_it_listens_and_what_each_connection_carried() {
             .write_all(&bytes[..count].to_ascii_uppercase())
             .unwrap();
         connection.write_all(b"!").unwrap();
-        // The server listens no more once this returns.
     });
-    let file = format!("listen = \"127.0.0.1:0\"\nto = \"{to}\"\n");
+    (address, serving)
+}
+
+/// Sends `ping` over TCP, finishes sending, and returns all that comes
+/// back.
+fn ping(to: &str) -> String {
+    let mut client = TcpStream::connect(to).unwrap();
+    client.write_all(b"ping").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+/// The command says where it listens, which a file may leave to the system,
+/// then when each connection is joined to the other address, and what it
+/// carried each way when it ends. A connection that finds nothing at the
+/// other address is said too. The other address may be a name, which is
+/// looked up for each connection, and each of its addresses is tried.
+#[test]
+fn it_says_where_it_listens_and_what_each_connection_carried() {
+    let (to, serving) = shout_once();
+    // A name that leads to this machine, over IPv6 first on many of them,
+    // where this server does not listen.
+    let to = format!("localhost:{}", to.port());
+    let file = format!("[[forwards]]\nlisten = \"127.0.0.1:0\"\nto = \"{to}\"\n");
     let forward = start("carried", &file);
     let line = || forward.line().expect("a line");
 
     let listening = line();
     let from = listening.strip_prefix("listening on ").expect("where");
-    let from: SocketAddr = from.parse().unwrap();
-    assert_ne!(from.port(), 0);
+    assert_ne!(from.parse::<SocketAddr>().unwrap().port(), 0);
 
-    let mut client = TcpStream::connect(from).unwrap();
-    client.write_all(b"ping").unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
-    let mut answer = String::new();
-    client.read_to_string(&mut answer).unwrap();
-    assert_eq!(answer, "PING!");
-    assert_eq!(line(), "1 joined");
-    assert_eq!(line(), "1 ended sent 4 received 5");
+    assert_eq!(ping(from), "PING!");
+    assert_eq!(line(), format!("{from} 1 joined"));
+    assert_eq!(line(), format!("{from} 1 ended sent 4 received 5"));
 
     // Nothing listens at the other address any more.
     serving.join().unwrap();
     let mut client = TcpStream::connect(from).unwrap();
     assert_eq!(client.read(&mut [0u8; 8]).unwrap_or(0), 0);
-    assert!(line().starts_with("2 unreachable: "));
+    assert!(line().starts_with(&format!("{from} 2 unreachable: ")));
 }
 
-/// The same lines tell of UDP, where a connection is all that one sender
-/// writes: it is joined at the sender's first datagram, and ends once it
-/// has been quiet for the time of the file.
+/// One file names several forwards, of TCP and of UDP. Each line says which
+/// one it is about, by the address it listens on. For UDP, a connection is
+/// all that one sender writes: it is joined at the sender's first datagram,
+/// and ends once it has been quiet for the time of the file.
 #[test]
-fn it_says_the_same_of_the_datagrams_of_a_sender() {
+fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
+    let (to, _serving) = shout_once();
     // A server that sends back each datagram in upper case, and one byte
     // more.
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let to = server.local_addr().unwrap();
+    let datagrams_to = server.local_addr().unwrap();
     thread::spawn(move || {
         let mut bytes = [0u8; 16];
         while let Ok((count, from)) = server.recv_from(&mut bytes) {
@@ -80,40 +96,58 @@ fn it_says_the_same_of_the_datagrams_of_a_sender() {
             let _ = server.send_to(&answer, from);
         }
     });
-    let file =
-        format!("listen = \"127.0.0.1:0\"\nto = \"{to}\"\nprotocol = \"udp\"\nidle = \"300ms\"\n");
-    let forward = start("datagrams", &file);
+    let file = format!(
+        "[[forwards]]\nlisten = \"127.0.0.1:0\"\nto = \"{to}\"\n\n\
+         [[forwards]]\nlisten = \"127.0.0.1:0\"\nto = \"{datagrams_to}\"\n\
+         protocol = \"udp\"\nidle = \"300ms\"\n"
+    );
+    let forward = start("several", &file);
     let line = || forward.line().expect("a line");
 
-    let listening = line();
-    let from = listening.strip_prefix("listening on ").expect("where");
+    // In the order of the file.
+    let (first, second) = (line(), line());
+    let from = first.strip_prefix("listening on ").expect("where");
+    let datagrams = second.strip_prefix("listening on ").expect("where");
+    let datagrams_from = datagrams.strip_suffix("/udp").expect("which protocol");
+
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sender.connect(from).unwrap();
+    sender.connect(datagrams_from).unwrap();
     for _ in 0..2 {
         sender.send(b"ping").unwrap();
         let mut answer = [0u8; 16];
         let count = sender.recv(&mut answer).unwrap();
         assert_eq!(&answer[..count], b"PING!");
     }
-    assert_eq!(line(), "1 joined");
-    assert_eq!(line(), "1 ended sent 8 received 10");
+    assert_eq!(line(), format!("{datagrams} 1 joined"));
+    assert_eq!(line(), format!("{datagrams} 1 ended sent 8 received 10"));
+
+    assert_eq!(ping(from), "PING!");
+    assert_eq!(line(), format!("{from} 1 joined"));
+    assert_eq!(line(), format!("{from} 1 ended sent 4 received 5"));
 }
 
-/// A key that the description does not have, an address that is not one,
-/// a key of the other protocol, and an address that is taken each end the
-/// command. It says what is wrong, and has served nothing.
+/// A key that the description does not have, a destination that names no
+/// port, a key of the other protocol, a file with no forward, and an
+/// address that is taken each end the command. It says what is wrong, and
+/// has served nothing: not even the forwards before the one that is wrong.
 #[test]
 fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
     let holder = TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = holder.local_addr().unwrap();
-    let free = "listen = \"127.0.0.1:0\"";
+    let free = "[[forwards]]\nlisten = \"127.0.0.1:0\"";
     let to = "to = \"127.0.0.1:9\"";
     for (name, text, said) in [
         ("key", format!("{free}\n{to}\nmax = 3\n"), "`max`"),
         (
-            "address",
+            "top",
+            format!("listen = \"127.0.0.1:0\"\n{to}\n"),
+            "`listen`",
+        ),
+        ("none", "forwards = []\n".to_owned(), "`forwards` is empty"),
+        (
+            "port",
             format!("{free}\nto = \"example.com\"\n"),
-            "invalid socket address",
+            "`to` is `example.com`",
         ),
         (
             "protocol",
@@ -127,7 +161,7 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         ),
         (
             "taken",
-            format!("listen = \"{taken}\"\n{to}\n"),
+            format!("{free}\n{to}\n\n[[forwards]]\nlisten = \"{taken}\"\n{to}\n"),
             &taken.to_string(),
         ),
     ] {

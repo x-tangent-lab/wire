@@ -42,28 +42,30 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and a command that does the plain case from a file. `port-forward serve <file>` listens at one address and carries each connection to another, until it is killed.
+The crate is a library, and a command that does the plain case from a file. `port-forward serve <file>` listens at each address that a TOML file names, and carries each connection to the address that the file names for it, until it is killed.
 
-**The file** holds:
+**The file** holds `[[forwards]]`, once for each address to listen on:
 
 - `listen`: the address to listen on. With port 0, the system chooses a free one.
-- `to`: the address that each connection is carried to.
+- `to`: where each connection is carried to: an address or a name, a colon and a port, such as `"192.0.2.7:5432"` or `"db.example.com:5432"`. A name is looked up for each connection, so that it is followed when it changes, and each of its addresses is tried.
 - `protocol`: `"tcp"` or `"udp"`. Without this key it is `"tcp"`.
 - `max_connections`: how many connections are carried at the same time. Without this key it is 1024.
 - `connect_limit`, for TCP: how long the other address may take to accept a connection. Without this key it is `"10s"`.
 - `idle`: how long a connection may be quiet before it ends. For UDP, which has no other end to a connection, it is `"2m"` without this key: the shortest that the rules for address translators allow (RFC 4787). For TCP, a connection may be quiet for as long as it likes without this key.
 
-A key that is none of these, or that is for the other protocol, is an error, and nothing is served.
+A key that is none of these, or that is for the other protocol, is an error. So is an address that cannot be listened on. Nothing is served then, of any forward.
 
 **The command**
 
-- Prints where it listens, then one line when a connection is joined to the other address, and one when it ends, with the bytes it carried each way. Each line starts with the number of the connection:
+- Prints where each forward listens, in the order of the file, then one line when a connection is joined to the other address, and one when it ends, with the bytes it carried each way. Each line starts with the address that its forward listens on, which `/udp` follows for UDP, then the number of the connection, counted for each forward:
 
   ```text
   listening on 127.0.0.1:8080
-  1 joined
-  1 ended sent 78 received 890
-  2 unreachable: Connection refused (os error 111)
+  listening on 127.0.0.1:5353/udp
+  127.0.0.1:8080 1 joined
+  127.0.0.1:8080 1 ended sent 78 received 890
+  127.0.0.1:5353/udp 1 joined
+  127.0.0.1:8080 2 unreachable: Connection refused (os error 111)
   ```
 
 - Ends every connection when it is killed.
@@ -91,6 +93,7 @@ The servers are on the loopback, so the examples need no internet. The commands 
 ```toml
 # port.toml
 # Port 8739 of this machine leads to the web server on port 8741.
+[[forwards]]
 listen = "127.0.0.1:8739"
 to = "127.0.0.1:8741"
 ```
@@ -149,6 +152,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```toml
 # datagrams.toml
 # Port 8745 of this machine leads to the server on port 8747, for UDP.
+[[forwards]]
 listen = "127.0.0.1:8745"
 to = "127.0.0.1:8747"
 protocol = "udp"

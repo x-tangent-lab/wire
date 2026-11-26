@@ -1,10 +1,10 @@
-//! The `port-forward` command: listens at the address that a file names, and
-//! carries each connection to the address that the file names for it.
+//! The `port-forward` command: listens at each address that a file names,
+//! and carries each connection to the address that the file names for it.
 
 use std::env;
 use std::error::Error;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
@@ -17,10 +17,19 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Serve {
+    /// What to carry, each from one address to another.
+    forwards: Vec<Forward>,
+}
+
+/// One address to listen on, and where its connections are carried to.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forward {
     /// The address to listen on. With port 0, the system chooses a free one.
     listen: SocketAddr,
-    /// The address that each connection is carried to.
-    to: SocketAddr,
+    /// Where each connection is carried to: an address or a name, a colon
+    /// and a port. A name is looked up for each connection.
+    to: String,
     #[serde(default)]
     protocol: Protocol,
     /// How many connections are carried at the same time.
@@ -72,52 +81,123 @@ fn main() -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Starts to serve what a file describes, and says where it listens.
-fn start(file: &Path) -> Result<Serving, Box<dyn Error>> {
-    let serve: Serve = cli_support::read(file)?;
-    let Serve { listen, to, .. } = serve;
-    let taken = |error: io::Error| format!("{listen}: {error}");
-    let misplaced = |key: &str, of: &str| format!("{}: `{key}` is for {of}", file.display());
-    let serving = match (serve.protocol, serve.connect_limit, serve.idle) {
-        (Protocol::Tcp, limit, idle) => {
-            let limit = limit.unwrap_or(CONNECT_LIMIT);
-            let listener = TcpListener::bind(listen).map_err(taken)?;
-            say(&format!("listening on {}", listener.local_addr()?));
-            tcp::serve(listener, serve.max_connections, idle, move |connection| {
-                let number = connection.number();
-                match TcpStream::connect_timeout(&to, limit) {
-                    Ok(reached) => carried(number, || connection.join(reached)),
-                    Err(error) => say(&format!("{number} unreachable: {error}")),
-                }
-            })?
+/// Starts to serve what a file describes, all of it or none, and says
+/// where it listens.
+fn start(file: &Path) -> Result<Vec<Serving>, Box<dyn Error>> {
+    let Serve { forwards } = cli_support::read(file)?;
+    let wrong = |what: String| format!("{}: {what}", file.display());
+    if forwards.is_empty() {
+        return Err(wrong("`forwards` is empty".into()).into());
+    }
+    // Every forward is checked before any is served.
+    for forward in &forwards {
+        let Forward { to, protocol, .. } = forward;
+        if !names_a_port(to) {
+            let takes = "is not an address or a name, a colon and a port";
+            return Err(wrong(format!("`to` is `{to}`, which {takes}")).into());
         }
-        (Protocol::Udp, None, idle) => {
-            let socket = UdpSocket::bind(listen).map_err(taken)?;
-            say(&format!("listening on {}", socket.local_addr()?));
-            let idle = idle.unwrap_or(IDLE);
-            udp::serve(socket, serve.max_connections, idle, move |connection| {
-                let number = connection.number();
-                match toward(to) {
-                    Ok(reached) => carried(number, || connection.join(reached)),
-                    Err(error) => say(&format!("{number} unreachable: {error}")),
-                }
-            })?
+        if matches!(protocol, Protocol::Udp) && forward.connect_limit.is_some() {
+            return Err(wrong("`connect_limit` is for TCP".into()).into());
         }
-        (Protocol::Udp, Some(_), _) => return Err(misplaced("connect_limit", "TCP").into()),
-    };
-    Ok(serving)
+    }
+    // Every address is taken before any is served, so that the command
+    // serves all of the file or none of it.
+    let taken = forwards.into_iter().map(Taken::new);
+    let taken = taken.collect::<Result<Vec<Taken>, String>>()?;
+    Ok(taken
+        .into_iter()
+        .map(Taken::serve)
+        .collect::<io::Result<_>>()?)
+}
+
+/// Whether a text ends with a colon and a port from 1 to 65535, after
+/// something that may be a host.
+fn names_a_port(to: &str) -> bool {
+    let port = to.rsplit_once(':').filter(|(host, _)| !host.is_empty());
+    port.is_some_and(|(_, port)| port.parse::<u16>().is_ok_and(|port| port != 0))
+}
+
+/// A forward whose address to listen on is taken, and not served yet.
+enum Taken {
+    Tcp(TcpListener, Forward),
+    Udp(UdpSocket, Forward),
+}
+
+impl Taken {
+    /// Takes the address that a forward listens on.
+    fn new(forward: Forward) -> Result<Taken, String> {
+        let listen = forward.listen;
+        let taken = |error: io::Error| format!("{listen}: {error}");
+        Ok(match forward.protocol {
+            Protocol::Tcp => Taken::Tcp(TcpListener::bind(listen).map_err(taken)?, forward),
+            Protocol::Udp => Taken::Udp(UdpSocket::bind(listen).map_err(taken)?, forward),
+        })
+    }
+
+    /// Says where the forward listens, and starts to serve it. The address
+    /// as it is served names the forward on each of its lines.
+    fn serve(self) -> io::Result<Serving> {
+        match self {
+            Taken::Tcp(listener, forward) => {
+                let Forward { to, .. } = forward;
+                let limit = forward.connect_limit.unwrap_or(CONNECT_LIMIT);
+                let from = listener.local_addr()?.to_string();
+                say(&format!("listening on {from}"));
+                let each = move |connection: tcp::Connection<'_>| {
+                    let number = connection.number();
+                    match reach(&to, limit) {
+                        Ok(reached) => carried(&from, number, || connection.join(reached)),
+                        Err(error) => say(&format!("{from} {number} unreachable: {error}")),
+                    }
+                };
+                tcp::serve(listener, forward.max_connections, forward.idle, each)
+            }
+            Taken::Udp(socket, forward) => {
+                let Forward { to, .. } = forward;
+                let from = format!("{}/udp", socket.local_addr()?);
+                say(&format!("listening on {from}"));
+                let idle = forward.idle.unwrap_or(IDLE);
+                let each = move |connection: udp::Connection<'_>| {
+                    let number = connection.number();
+                    match toward(&to) {
+                        Ok(reached) => carried(&from, number, || connection.join(reached)),
+                        Err(error) => say(&format!("{from} {number} unreachable: {error}")),
+                    }
+                };
+                udp::serve(socket, forward.max_connections, idle, each)
+            }
+        }
+    }
 }
 
 /// Says that a connection is joined, carries it with `join`, and says what
 /// it carried each way once it has ended.
-fn carried(number: u64, join: impl FnOnce() -> (u64, u64)) {
-    say(&format!("{number} joined"));
+fn carried(from: &str, number: u64, join: impl FnOnce() -> (u64, u64)) {
+    say(&format!("{from} {number} joined"));
     let (sent, received) = join();
-    say(&format!("{number} ended sent {sent} received {received}"));
+    say(&format!(
+        "{from} {number} ended sent {sent} received {received}"
+    ));
 }
 
-/// A UDP socket that is connected to this address.
-fn toward(to: SocketAddr) -> io::Result<UdpSocket> {
+/// Connects to the first address of `to` that accepts within `limit`. A
+/// name is looked up now, so that it is followed when it changes.
+fn reach(to: &str, limit: Duration) -> io::Result<TcpStream> {
+    let mut refused = io::Error::new(io::ErrorKind::NotFound, "the name has no address");
+    for address in to.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, limit) {
+            Ok(reached) => return Ok(reached),
+            Err(error) => refused = error,
+        }
+    }
+    Err(refused)
+}
+
+/// A UDP socket that is connected to the first address of `to`. A name is
+/// looked up now.
+fn toward(to: &str) -> io::Result<UdpSocket> {
+    let nowhere = || io::Error::new(io::ErrorKind::NotFound, "the name has no address");
+    let to = to.to_socket_addrs()?.next().ok_or_else(nowhere)?;
     let anywhere: SocketAddr = match to {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
