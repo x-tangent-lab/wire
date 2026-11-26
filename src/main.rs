@@ -3,14 +3,17 @@
 
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::path::Path;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use port_forward::{Serving, tcp, udp};
+use port_forward::{Connection, Serving, Stream, tcp, udp, unix};
 use serde::Deserialize;
 
 /// What a file describes.
@@ -25,11 +28,13 @@ struct Serve {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Forward {
-    /// The address to listen on. With port 0, the system chooses a free one.
-    listen: SocketAddr,
+    /// Where to listen: an address, where the system chooses the port when
+    /// it is 0, or the path of a Unix socket.
+    listen: Place,
     /// Where each connection is carried to: an address or a name, a colon
-    /// and a port. A name is looked up for each connection.
-    to: String,
+    /// and a port, or the path of a Unix socket. A name is looked up for
+    /// each connection.
+    to: Place,
     #[serde(default)]
     protocol: Protocol,
     /// How many connections are carried at the same time.
@@ -41,6 +46,26 @@ struct Forward {
     /// How long a connection may be quiet before it ends.
     #[serde(default, with = "humantime_serde")]
     idle: Option<Duration>,
+}
+
+/// One end of a forward, as a file writes it.
+#[derive(Deserialize, Clone)]
+#[serde(from = "String")]
+enum Place {
+    /// The path of a Unix socket, which starts with `/` or with `.`.
+    Path(PathBuf),
+    /// Anything else, which is to be a host, a colon and a port.
+    Address(String),
+}
+
+impl From<String> for Place {
+    fn from(written: String) -> Place {
+        if written.starts_with(['/', '.']) {
+            Place::Path(written.into())
+        } else {
+            Place::Address(written)
+        }
+    }
 }
 
 /// What is carried.
@@ -84,20 +109,38 @@ fn main() -> ExitCode {
 /// Starts to serve what a file describes, all of it or none, and says
 /// where it listens.
 fn start(file: &Path) -> Result<Vec<Serving>, Box<dyn Error>> {
-    let Serve { forwards } = cli_support::read(file)?;
+    let Serve { mut forwards } = cli_support::read(file)?;
     let wrong = |what: String| format!("{}: {what}", file.display());
     if forwards.is_empty() {
         return Err(wrong("`forwards` is empty".into()).into());
     }
+    // The path of a socket that does not start at the root starts at the
+    // folder of the file, so that a file can be moved with its sockets.
+    let folder = cli_support::folder(file)?;
+    for Forward { listen, to, .. } in &mut forwards {
+        for place in [listen, to] {
+            if let Place::Path(path) = place {
+                // Without the `.` that a path beside the file starts with.
+                *path = folder.join(&path).components().collect();
+            }
+        }
+    }
     // Every forward is checked before any is served.
     for forward in &forwards {
-        let Forward { to, protocol, .. } = forward;
-        if !names_a_port(to) {
-            let takes = "is not an address or a name, a colon and a port";
+        let Forward { listen, to, .. } = forward;
+        let datagrams = matches!(forward.protocol, Protocol::Udp);
+        if let Place::Address(to) = to
+            && !names_a_port(to)
+        {
+            let takes = "is not the path of a Unix socket, nor a host, a colon and a port";
             return Err(wrong(format!("`to` is `{to}`, which {takes}")).into());
         }
-        if matches!(protocol, Protocol::Udp) && forward.connect_limit.is_some() {
+        if datagrams && forward.connect_limit.is_some() {
             return Err(wrong("`connect_limit` is for TCP".into()).into());
+        }
+        if datagrams && matches!((listen, to), (Place::Path(_), _) | (_, Place::Path(_))) {
+            let stream = "a Unix socket carries a stream here, which UDP is not";
+            return Err(wrong(stream.into()).into());
         }
     }
     // Every address is taken before any is served, so that the command
@@ -117,49 +160,74 @@ fn names_a_port(to: &str) -> bool {
     port.is_some_and(|(_, port)| port.parse::<u16>().is_ok_and(|port| port != 0))
 }
 
-/// A forward whose address to listen on is taken, and not served yet.
+/// A forward whose place to listen at is taken, and not served yet.
 enum Taken {
     Tcp(TcpListener, Forward),
     Udp(UdpSocket, Forward),
+    Unix(UnixListener, Forward),
 }
 
 impl Taken {
-    /// Takes the address that a forward listens on.
+    /// Takes the place that a forward listens at.
     fn new(forward: Forward) -> Result<Taken, String> {
-        let listen = forward.listen;
-        let taken = |error: io::Error| format!("{listen}: {error}");
-        Ok(match forward.protocol {
-            Protocol::Tcp => Taken::Tcp(TcpListener::bind(listen).map_err(taken)?, forward),
-            Protocol::Udp => Taken::Udp(UdpSocket::bind(listen).map_err(taken)?, forward),
+        Ok(match (forward.listen.clone(), forward.protocol) {
+            (Place::Path(path), _) => {
+                let taken = |error: io::Error| format!("{}: {error}", path.display());
+                Taken::Unix(listen_at(&path).map_err(taken)?, forward)
+            }
+            (Place::Address(written), protocol) => {
+                let listen: SocketAddr = written
+                    .parse()
+                    .map_err(|error| format!("`listen` is `{written}`: {error}"))?;
+                let taken = |error: io::Error| format!("{listen}: {error}");
+                match protocol {
+                    Protocol::Tcp => Taken::Tcp(TcpListener::bind(listen).map_err(taken)?, forward),
+                    Protocol::Udp => Taken::Udp(UdpSocket::bind(listen).map_err(taken)?, forward),
+                }
+            }
         })
     }
 
-    /// Says where the forward listens, and starts to serve it. The address
+    /// Says where the forward listens, and starts to serve it. The place
     /// as it is served names the forward on each of its lines.
     fn serve(self) -> io::Result<Serving> {
         match self {
             Taken::Tcp(listener, forward) => {
-                let Forward { to, .. } = forward;
                 let limit = forward.connect_limit.unwrap_or(CONNECT_LIMIT);
                 let from = listener.local_addr()?.to_string();
                 say(&format!("listening on {from}"));
+                let to = forward.to;
                 let each = move |connection: tcp::Connection<'_>| {
-                    let number = connection.number();
-                    match reach(&to, limit) {
-                        Ok(reached) => carried(&from, number, || connection.join(reached)),
-                        Err(error) => say(&format!("{from} {number} unreachable: {error}")),
-                    }
+                    carry(connection, &from, &to, limit);
                 };
                 tcp::serve(listener, forward.max_connections, forward.idle, each)
             }
+            Taken::Unix(listener, forward) => {
+                let limit = forward.connect_limit.unwrap_or(CONNECT_LIMIT);
+                let Place::Path(from) = forward.listen else {
+                    return Err(io::Error::other("a Unix socket listens at a path"));
+                };
+                let from = from.display().to_string();
+                say(&format!("listening on {from}"));
+                let to = forward.to;
+                let each = move |connection: unix::Connection<'_>| {
+                    carry(connection, &from, &to, limit);
+                };
+                unix::serve(listener, forward.max_connections, forward.idle, each)
+            }
             Taken::Udp(socket, forward) => {
-                let Forward { to, .. } = forward;
                 let from = format!("{}/udp", socket.local_addr()?);
                 say(&format!("listening on {from}"));
                 let idle = forward.idle.unwrap_or(IDLE);
+                let to = forward.to;
                 let each = move |connection: udp::Connection<'_>| {
                     let number = connection.number();
-                    match toward(&to) {
+                    // A file whose datagrams go to a path was refused.
+                    let reached = match &to {
+                        Place::Address(to) => toward(to),
+                        Place::Path(_) => Err(io::ErrorKind::Unsupported.into()),
+                    };
+                    match reached {
                         Ok(reached) => carried(&from, number, || connection.join(reached)),
                         Err(error) => say(&format!("{from} {number} unreachable: {error}")),
                     }
@@ -167,6 +235,34 @@ impl Taken {
                 udp::serve(socket, forward.max_connections, idle, each)
             }
         }
+    }
+}
+
+/// Listens at the path of a Unix socket. A socket that is there and that
+/// nothing listens at any more is one that an earlier command left: it is
+/// removed first. Anything else that is there is not touched.
+fn listen_at(path: &Path) -> io::Result<UnixListener> {
+    let left = fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket());
+    let refused = |error: io::Error| error.kind() == io::ErrorKind::ConnectionRefused;
+    if left && UnixStream::connect(path).is_err_and(refused) {
+        fs::remove_file(path)?;
+    }
+    UnixListener::bind(path)
+}
+
+/// Opens the other side of a connection of a stream, joins the two, and
+/// says what happened.
+fn carry<C: Stream>(connection: Connection<'_, C>, from: &str, to: &Place, limit: Duration) {
+    let number = connection.number();
+    let joined = match to {
+        Place::Address(to) => {
+            reach(to, limit).map(|reached| carried(from, number, || connection.join(reached)))
+        }
+        Place::Path(to) => UnixStream::connect(to)
+            .map(|reached| carried(from, number, || connection.join(reached))),
+    };
+    if let Err(error) = joined {
+        say(&format!("{from} {number} unreachable: {error}"));
     }
 }
 

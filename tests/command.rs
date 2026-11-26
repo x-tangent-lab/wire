@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -164,6 +165,18 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
             format!("{free}\n{to}\n\n[[forwards]]\nlisten = \"{taken}\"\n{to}\n"),
             &taken.to_string(),
         ),
+        // Datagrams, toward the path of a Unix socket.
+        (
+            "stream",
+            format!("{free}\nto = \"/tmp/a.sock\"\nprotocol = \"udp\"\n"),
+            "carries a stream",
+        ),
+        // A path where something is that is no socket: this very file.
+        (
+            "held",
+            format!("[[forwards]]\nlisten = \"./command-held.toml\"\n{to}\n"),
+            "command-held.toml: ",
+        ),
     ] {
         let forward = start(name, &text);
         assert_eq!(forward.line(), None, "{name}");
@@ -171,4 +184,68 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         assert_eq!(status, Some(1), "{name}");
         assert!(complaint.contains(said), "{name}: {complaint}");
     }
+}
+
+/// Either end of a forward may be a Unix socket, which the file names by
+/// its path. A path that does not start at the root starts at the folder of
+/// the file. A socket that an earlier command left at a path is replaced.
+#[test]
+fn either_end_of_a_forward_may_be_a_unix_socket() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-unix");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let (inside, outside) = (folder.join("in.sock"), folder.join("out.sock"));
+
+    let (to, _serving) = shout_once();
+    // The same server, on a Unix socket.
+    let server = UnixListener::bind(&outside).unwrap();
+    thread::spawn(move || {
+        let (mut connection, _) = server.accept().unwrap();
+        let mut bytes = [0u8; 16];
+        let count = connection.read(&mut bytes).unwrap();
+        let mut answer = bytes[..count].to_ascii_uppercase();
+        answer.push(b'!');
+        connection.write_all(&answer).unwrap();
+    });
+    let file = folder.join("forward.toml");
+    let text = format!(
+        "[[forwards]]\nlisten = \"./in.sock\"\nto = \"{to}\"\n\n\
+         [[forwards]]\nlisten = \"127.0.0.1:0\"\nto = \"./out.sock\"\n"
+    );
+    fs::write(&file, text).unwrap();
+    let start = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_port-forward"));
+        trial::start(command.arg("serve").arg(&file)).unwrap()
+    };
+    let forward = start();
+    let line = || forward.line().expect("a line");
+
+    let (from, other) = (inside.display().to_string(), line());
+    let other = other
+        .strip_prefix("listening on ")
+        .expect("where")
+        .to_owned();
+    assert_eq!(other, from);
+    let listening = line();
+    let from_tcp = listening.strip_prefix("listening on ").expect("where");
+
+    let mut client = UnixStream::connect(&inside).unwrap();
+    client.write_all(b"ping").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert_eq!(answer, "PING!");
+    assert_eq!(line(), format!("{from} 1 joined"));
+    assert_eq!(line(), format!("{from} 1 ended sent 4 received 5"));
+
+    assert_eq!(ping(from_tcp), "PING!");
+    assert_eq!(line(), format!("{from_tcp} 1 joined"));
+    assert_eq!(line(), format!("{from_tcp} 1 ended sent 4 received 5"));
+
+    // The command is killed, and leaves its socket. The next one takes the
+    // place again.
+    drop(forward);
+    assert!(inside.exists());
+    let again = start();
+    assert_eq!(again.line(), Some(format!("listening on {from}")));
 }

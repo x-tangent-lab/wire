@@ -1,12 +1,12 @@
 # port-forward
 
-Serve a socket, and join each connection that comes to it to another one, for TCP and for UDP.
+Serve a socket, and join each connection that comes to it to another one, for TCP, for Unix sockets and for UDP.
 
 ## Scope
 
-It carries TCP and UDP with the same notions: a connection, a function of the caller that decides for each one, a limit on how many are carried at the same time, and a stop that ends them all.
+It carries a stream, over TCP or over a Unix socket, and the datagrams of UDP, with the same notions: a connection, a function of the caller that decides for each one, a limit on how many are carried at the same time, and a stop that ends them all.
 
-**For both**
+**For all**
 
 - Serve a socket it is given, in whatever network that socket lives, on threads of its own.
 - Give each new connection to a function of the caller, on a thread of that connection. The function decides: it joins the connection to another one, which it opens, or it returns, which ends the connection.
@@ -14,9 +14,10 @@ It carries TCP and UDP with the same notions: a connection, a function of the ca
 - Serve no more connections at the same time than the caller allows.
 - Stop when the caller drops it: the socket closes, every connection ends, and the drop returns once the function of each connection has returned.
 
-**TCP** (`tcp`)
+**A stream** (`tcp`, `unix`)
 
-- A connection is one that the listening socket accepts. The function can read what it asks for and answer it before it joins it.
+- A connection is one that the listening socket accepts, which is of TCP or a Unix socket. The function can read what it asks for and answer it before it joins it.
+- It is joined to a connection of either kind: one that came over TCP to a Unix socket, or the other way round.
 - Joined, what each side sends is copied to the other as it comes, until both have finished sending or one of them breaks. A side that has finished sending still gets its answer.
 - With a quiet time, it also ends once neither side has sent anything for that long, so that a connection whose other end is gone without a word does not stay for ever. Without one, it may be quiet for as long as it likes.
 - A client that comes while as many connections are open as allowed waits.
@@ -34,7 +35,8 @@ It carries TCP and UDP with the same notions: a connection, a function of the ca
 
 - Open the other connection, or decide where it leads. The caller's function does.
 - Read or change what a connection carries.
-- Carry what is neither TCP nor UDP.
+- Carry what is none of these, such as the datagrams of a Unix socket.
+- Make or remove the file of a Unix socket. The caller listens there, and gives the socket.
 
 ## What it must not know
 
@@ -46,9 +48,9 @@ The crate is a library, and a command that does the plain case from a file. `por
 
 **The file** holds `[[forwards]]`, once for each address to listen on:
 
-- `listen`: the address to listen on. With port 0, the system chooses a free one.
-- `to`: where each connection is carried to: an address or a name, a colon and a port, such as `"192.0.2.7:5432"` or `"db.example.com:5432"`. A name is looked up for each connection, so that it is followed when it changes, and each of its addresses is tried.
-- `protocol`: `"tcp"` or `"udp"`. Without this key it is `"tcp"`.
+- `listen`: where to listen. It is an address, where the system chooses a free port when it is 0, or the path of a Unix socket, which starts with `/` or with `.`. A path that does not start at the root starts at the folder of the file. A socket that an earlier command left at the path is replaced, and anything else that is there is an error.
+- `to`: where each connection is carried to: an address or a name, a colon and a port, such as `"192.0.2.7:5432"` or `"db.example.com:5432"`, or the path of a Unix socket, such as `"/run/app.sock"`. A name is looked up for each connection, so that it is followed when it changes, and each of its addresses is tried.
+- `protocol`: `"tcp"` or `"udp"`, for an address. Without this key it is `"tcp"`. A Unix socket carries a stream, so it goes with no `"udp"`.
 - `max_connections`: how many connections are carried at the same time. Without this key it is 1024.
 - `connect_limit`, for TCP: how long the other address may take to accept a connection. Without this key it is `"10s"`.
 - `idle`: how long a connection may be quiet before it ends. For UDP, which has no other end to a connection, it is `"2m"` without this key: the shortest that the rules for address translators allow (RFC 4787). For TCP, a connection may be quiet for as long as it likes without this key.
@@ -141,6 +143,89 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut greeting = String::new();
     TcpStream::connect(port)?.read_to_string(&mut greeting)?;
     assert_eq!(greeting, "hello from the server\n");
+    Ok(())
+}
+```
+
+</details>
+
+### Forward a port to a Unix socket
+
+```toml
+# unix.toml
+# Port 8751 of this machine leads to the socket beside this file.
+[[forwards]]
+listen = "127.0.0.1:8751"
+to = "./served.sock"
+```
+
+A server that listens on a Unix socket, and answers each connection as a web server does:
+
+```python
+# served.py
+import socket
+
+server = socket.socket(socket.AF_UNIX)
+server.bind("served.sock")
+server.listen()
+while True:
+    connection, _ = server.accept()
+    connection.recv(4096)
+    connection.sendall(b"HTTP/1.0 200 OK\r\n\r\nfrom the socket\n")
+    connection.close()
+```
+
+A client that only knows addresses reaches it through the port.
+
+```console
+$ python3 served.py & server=$!
+$ until [ -S served.sock ]; do sleep 0.1; done
+$ port-forward serve unix.toml > /dev/null & forward=$!
+$ until curl -sf http://127.0.0.1:8751/; do sleep 0.1; done
+from the socket
+$ kill $server $forward
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::thread;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // A server on a Unix socket, which sends back what it is sent.
+    let path = std::env::temp_dir().join(format!("port-forward-{}.sock", std::process::id()));
+    let server = UnixListener::bind(&path)?;
+    thread::spawn(move || {
+        for connection in server.incoming() {
+            let Ok(mut connection) = connection else { break };
+            let mut sent = Vec::new();
+            let _ = connection.read_to_end(&mut sent);
+            let _ = connection.write_all(&sent);
+        }
+    });
+
+    // A port of TCP. Each of its connections is joined to that socket.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let to = path.clone();
+    let _serving = port_forward::tcp::serve(listener, 16, None, move |connection| {
+        if let Ok(reached) = UnixStream::connect(&to) {
+            connection.join(reached);
+        }
+    })?;
+
+    let mut client = TcpStream::connect(address)?;
+    client.write_all(b"through the port")?;
+    client.shutdown(Shutdown::Write)?;
+    let mut answer = String::new();
+    client.read_to_string(&mut answer)?;
+    assert_eq!(answer, "through the port");
+    std::fs::remove_file(path)?;
     Ok(())
 }
 ```
