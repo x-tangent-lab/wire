@@ -27,9 +27,9 @@ required-features = ["command"]
 
 [dependencies]
 described = { path = "../described", optional = true }
-humantime-serde = { version = "1.1.1", optional = true }
-rustix = { version = "1.1.6", features = ["event"] }
-serde = { version = "1.0.229", features = ["derive"], optional = true }
+humantime-serde = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["event"] }
+serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
 test-support = { path = "../test-support" }
