@@ -7,6 +7,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -19,6 +20,8 @@ use crate::{Serving, copy};
 pub struct Connection<'a> {
     number: u64,
     client: &'a Arc<TcpStream>,
+    /// How long it may be quiet once it is joined.
+    idle: Option<Duration>,
     live: &'a Live,
 }
 
@@ -40,11 +43,13 @@ impl Connection<'_> {
     /// breaks. Returns how many bytes went to the destination, and how many
     /// came back.
     ///
-    /// Stopping the serving ends both.
+    /// When the socket is served with a quiet time, the connection also
+    /// ends once neither side has sent anything for that long. Stopping the
+    /// serving ends both.
     pub fn join(self, destination: TcpStream) -> (u64, u64) {
         let destination = Arc::new(destination);
         self.live.add(self.number, &destination);
-        copy::both_ways(self.client, &destination)
+        copy::both_ways(self.client, &destination, self.idle)
     }
 }
 
@@ -54,16 +59,22 @@ impl Connection<'_> {
 /// The listening socket may be in any network. No more than
 /// `max_connections` are served at the same time: a client that comes while
 /// that many are open waits until one of them has ended.
+///
+/// With `idle`, a connection that is joined ends once neither side has sent
+/// anything for that long: one whose other end is gone without a word does
+/// not stay for ever. Without it, a connection may be quiet for as long as
+/// it likes.
 pub fn serve(
     listener: TcpListener,
     max_connections: usize,
+    idle: Option<Duration>,
     each: impl Fn(Connection<'_>) + Send + Sync + 'static,
 ) -> io::Result<Serving> {
     // A connection that has gone before it is accepted must not hold the
     // serving thread, which would then miss the order to stop.
     listener.set_nonblocking(true)?;
     Serving::start(move |stopped, ended| {
-        run(&listener, &stopped, &ended, max_connections, &each);
+        run(&listener, &stopped, &ended, max_connections, idle, &each);
     })
 }
 
@@ -74,6 +85,7 @@ fn run(
     stopped: &UnixStream,
     mut ended: &UnixStream,
     max_connections: usize,
+    idle: Option<Duration>,
     each: &(dyn Fn(Connection<'_>) + Sync),
 ) {
     let live = Live::default();
@@ -89,6 +101,7 @@ fn run(
                 each(Connection {
                     number,
                     client: &client,
+                    idle,
                     live,
                 });
                 live.forget(number);

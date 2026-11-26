@@ -34,7 +34,7 @@ fn serve(
     let address = listener.local_addr().unwrap();
     (
         address,
-        tcp::serve(listener, max_connections, each).unwrap(),
+        tcp::serve(listener, max_connections, None, each).unwrap(),
     )
 }
 
@@ -227,4 +227,48 @@ fn dropping_it_does_not_wait_for_a_function_that_still_listens_to_its_client() {
     drop(serving);
     assert!(started.elapsed() < PATIENCE);
     assert!(matches!(client.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+}
+
+/// With a quiet time, a connection lasts for as long as one side sends,
+/// however long that is and whichever side it is, and ends once neither has
+/// sent anything for that time. Both sides are told that it has ended.
+#[test]
+fn a_connection_that_is_quiet_both_ways_for_too_long_ends() {
+    let quiet = Duration::from_millis(400);
+    let between = Duration::from_millis(150);
+    // A server that sends by itself for longer than the quiet time, with
+    // less than it between two bytes, then waits for its client to end.
+    let (port, served) = server(move |mut connection| {
+        for _ in 0..8 {
+            connection.write_all(b"x").unwrap();
+            thread::sleep(between);
+        }
+        read_all(&connection)
+    });
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (teller, carried) = mpsc::channel();
+    let _serving = tcp::serve(listener, 64, Some(quiet), move |connection| {
+        let _ = teller.send(join(connection, port));
+    })
+    .unwrap();
+
+    let mut client = connect(address);
+    assert_eq!(read_as_many(&client, "xxxxxxxx"), "xxxxxxxx");
+    // Then the client sends, for as long again.
+    let mut last = Instant::now();
+    for _ in 0..8 {
+        client.write_all(b"more").unwrap();
+        last = Instant::now();
+        thread::sleep(between);
+    }
+    assert!(carried.try_recv().is_err());
+
+    // It ends one quiet time after its last byte, give or take.
+    assert_eq!(carried.recv_timeout(PATIENCE), Ok((32, 8)));
+    let after = last.elapsed();
+    assert!(after >= quiet - Duration::from_millis(20), "{after:?}");
+    assert!(after < quiet + Duration::from_millis(400), "{after:?}");
+    assert_eq!(read_all(&client), "");
+    assert_eq!(served.recv_timeout(PATIENCE).unwrap(), "more".repeat(8));
 }

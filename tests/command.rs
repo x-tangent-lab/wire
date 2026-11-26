@@ -121,11 +121,6 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
             "`sctp`",
         ),
         (
-            "quiet",
-            format!("{free}\n{to}\nidle = \"1m\"\n"),
-            "`idle` is for UDP",
-        ),
-        (
             "connect",
             format!("{free}\n{to}\nprotocol = \"udp\"\nconnect_limit = \"1s\"\n"),
             "`connect_limit` is for TCP",

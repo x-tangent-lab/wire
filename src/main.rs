@@ -29,7 +29,7 @@ struct Serve {
     /// For TCP, how long the other address may take to accept a connection.
     #[serde(default, with = "humantime_serde")]
     connect_limit: Option<Duration>,
-    /// For UDP, how long a connection may be quiet before it ends.
+    /// How long a connection may be quiet before it ends.
     #[serde(default, with = "humantime_serde")]
     idle: Option<Duration>,
 }
@@ -51,8 +51,9 @@ fn many() -> usize {
 /// The limit on connecting of a file that names none.
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 
-/// The quiet time of a file that names none: the shortest that a connection
-/// of UDP should be kept for, by RFC 4787.
+/// The quiet time of a file for UDP that names none: the shortest that a
+/// connection of UDP should be kept for, by RFC 4787. A connection of TCP
+/// has an end of its own, and no quiet time unless the file names one.
 const IDLE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
@@ -78,11 +79,11 @@ fn start(file: &Path) -> Result<Serving, Box<dyn Error>> {
     let taken = |error: io::Error| format!("{listen}: {error}");
     let misplaced = |key: &str, of: &str| format!("{}: `{key}` is for {of}", file.display());
     let serving = match (serve.protocol, serve.connect_limit, serve.idle) {
-        (Protocol::Tcp, limit, None) => {
+        (Protocol::Tcp, limit, idle) => {
             let limit = limit.unwrap_or(CONNECT_LIMIT);
             let listener = TcpListener::bind(listen).map_err(taken)?;
             say(&format!("listening on {}", listener.local_addr()?));
-            tcp::serve(listener, serve.max_connections, move |connection| {
+            tcp::serve(listener, serve.max_connections, idle, move |connection| {
                 let number = connection.number();
                 match TcpStream::connect_timeout(&to, limit) {
                     Ok(reached) => carried(number, || connection.join(reached)),
@@ -102,7 +103,6 @@ fn start(file: &Path) -> Result<Serving, Box<dyn Error>> {
                 }
             })?
         }
-        (Protocol::Tcp, _, Some(_)) => return Err(misplaced("idle", "UDP").into()),
         (Protocol::Udp, Some(_), _) => return Err(misplaced("connect_limit", "TCP").into()),
     };
     Ok(serving)

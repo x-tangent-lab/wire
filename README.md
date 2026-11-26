@@ -18,6 +18,7 @@ It carries TCP and UDP with the same notions: a connection, a function of the ca
 
 - A connection is one that the listening socket accepts. The function can read what it asks for and answer it before it joins it.
 - Joined, what each side sends is copied to the other as it comes, until both have finished sending or one of them breaks. A side that has finished sending still gets its answer.
+- With a quiet time, it also ends once neither side has sent anything for that long, so that a connection whose other end is gone without a word does not stay for ever. Without one, it may be quiet for as long as it likes.
 - A client that comes while as many connections are open as allowed waits.
 
 **UDP** (`udp`)
@@ -50,7 +51,7 @@ The crate is a library, and a command that does the plain case from a file. `por
 - `protocol`: `"tcp"` or `"udp"`. Without this key it is `"tcp"`.
 - `max_connections`: how many connections are carried at the same time. Without this key it is 1024.
 - `connect_limit`, for TCP: how long the other address may take to accept a connection. Without this key it is `"10s"`.
-- `idle`, for UDP: how long a connection may be quiet before it ends. Without this key it is `"2m"`, the shortest that the rules for address translators allow (RFC 4787).
+- `idle`: how long a connection may be quiet before it ends. For UDP, which has no other end to a connection, it is `"2m"` without this key: the shortest that the rules for address translators allow (RFC 4787). For TCP, a connection may be quiet for as long as it likes without this key.
 
 A key that is none of these, or that is for the other protocol, is an error, and nothing is served.
 
@@ -128,7 +129,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // them are carried at the same time.
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?;
-    let _serving = port_forward::tcp::serve(listener, 16, move |connection| {
+    let _serving = port_forward::tcp::serve(listener, 16, None, move |connection| {
         if let Ok(server) = TcpStream::connect(served) {
             connection.join(server);
         }
@@ -267,7 +268,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (teller, carried) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?;
-    let _serving = port_forward::tcp::serve(listener, 16, move |connection| {
+    let _serving = port_forward::tcp::serve(listener, 16, None, move |connection| {
         // The word and no more: what follows it is for the server.
         let mut word = [0u8; 6];
         let mut client = connection.client();
