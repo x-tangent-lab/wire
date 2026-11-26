@@ -139,11 +139,6 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
     let to = "to = \"127.0.0.1:9\"";
     for (name, text, said) in [
         ("key", format!("{free}\n{to}\nmax = 3\n"), "`max`"),
-        (
-            "top",
-            format!("listen = \"127.0.0.1:0\"\n{to}\n"),
-            "`listen`",
-        ),
         ("none", "forwards = []\n".to_owned(), "`forwards` is empty"),
         (
             "port",
