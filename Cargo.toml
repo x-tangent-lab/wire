@@ -1,0 +1,35 @@
+[package]
+name = "port-forward"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Serve a listening socket, and join each connection it accepts to another one."
+
+[features]
+default = ["command"]
+# The `port-forward` command, which carries the connections of one address to
+# another as a TOML file says.
+command = ["dep:described", "dep:humantime-serde", "dep:serde"]
+
+[[bin]]
+name = "port-forward"
+required-features = ["command"]
+# The documentation of the crate is that of its library.
+doc = false
+
+[[test]]
+name = "command"
+required-features = ["command"]
+
+[[test]]
+name = "readme"
+required-features = ["command"]
+
+[dependencies]
+described = { path = "../described", optional = true }
+humantime-serde = { version = "1.1.1", optional = true }
+rustix = { version = "1.1.6", features = ["event"] }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+
+[dev-dependencies]
+test-support = { path = "../test-support" }
