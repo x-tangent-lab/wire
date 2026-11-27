@@ -92,80 +92,27 @@ Linux. The part for UDP asks the system which of its addresses a datagram was se
 
 ## Examples
 
-An example is a file where a file can say it, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. `cargo test` runs both.
+The first example is a file, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. The second is code alone, since a file cannot say it. `cargo test` runs them all.
 
 The servers are on the loopback, so the examples need no internet. The commands use `python3` for the servers and `curl` for a client.
 
-### Forward a port
+### Forward ports of TCP and of UDP, and to a Unix socket
 
 ```toml
-# port.toml
+# forward.toml
 # Port 8739 of this machine leads to the web server on port 8741.
 [forwards.web]
 listen = "127.0.0.1:8739"
 to = "127.0.0.1:8741"
-```
 
-The page of the server comes through the other port. It is asked for again until both listen.
-
-```console
-$ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & server=$!
-$ port-forward serve port.toml > /dev/null & forward=$!
-$ until curl -sf -o page.html http://127.0.0.1:8739/; do sleep 0.1; done
-$ grep -c "Directory listing" page.html
-2
-$ kill $server $forward
-```
-
-<details>
-<summary>The same with the library</summary>
-
-```rust
-use std::error::Error;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::thread;
-
-fn main() -> Result<(), Box<dyn Error>> {
-    // A server that greets whoever connects.
-    let server = TcpListener::bind("127.0.0.1:0")?;
-    let served = server.local_addr()?;
-    thread::spawn(move || {
-        if let Ok((mut connection, _)) = server.accept() {
-            let _ = connection.write_all(b"hello from the server\n");
-        }
-    });
-
-    // Another port, whose connections all go to that server. Up to 16 of
-    // them are carried at the same time.
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?;
-    let _serving = port_forward::tcp::serve(listener, 16, None, move |connection| {
-        if let Ok(server) = TcpStream::connect(served) {
-            connection.join(server);
-        }
-    })?;
-
-    let mut greeting = String::new();
-    TcpStream::connect(port)?.read_to_string(&mut greeting)?;
-    assert_eq!(greeting, "hello from the server\n");
-    Ok(())
-}
-```
-
-</details>
-
-### Forward a port to a Unix socket
-
-```toml
-# unix.toml
-# Port 8751 of this machine leads to the socket beside this file.
+# Port 8751 leads to a Unix socket. A path that does not start at the root
+# starts at the folder of this file.
 [forwards.socket]
 listen = "127.0.0.1:8751"
 to = "./served.sock"
 ```
 
-A server that listens on a Unix socket, and answers each connection as a web server does:
+Two more servers: one on that Unix socket, which answers each connection as a web server does, and one for UDP, which sends each datagram back in upper case. Then a sender of UDP, which asks until it is answered.
 
 ```python
 # served.py
@@ -180,76 +127,6 @@ while True:
     connection.sendall(b"HTTP/1.0 200 OK\r\n\r\nfrom the socket\n")
     connection.close()
 ```
-
-A client that only knows addresses reaches it through the port.
-
-```console
-$ python3 served.py & server=$!
-$ until [ -S served.sock ]; do sleep 0.1; done
-$ port-forward serve unix.toml > /dev/null & forward=$!
-$ until curl -sf http://127.0.0.1:8751/; do sleep 0.1; done
-from the socket
-$ kill $server $forward
-```
-
-<details>
-<summary>The same with the library</summary>
-
-```rust
-use std::error::Error;
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::thread;
-
-fn main() -> Result<(), Box<dyn Error>> {
-    // A server on a Unix socket, which sends back what it is sent.
-    let path = std::env::temp_dir().join(format!("port-forward-{}.sock", std::process::id()));
-    let server = UnixListener::bind(&path)?;
-    thread::spawn(move || {
-        for connection in server.incoming() {
-            let Ok(mut connection) = connection else { break };
-            let mut sent = Vec::new();
-            let _ = connection.read_to_end(&mut sent);
-            let _ = connection.write_all(&sent);
-        }
-    });
-
-    // A port of TCP. Each of its connections is joined to that socket.
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    let to = path.clone();
-    let _serving = port_forward::tcp::serve(listener, 16, None, move |connection| {
-        if let Ok(reached) = UnixStream::connect(&to) {
-            connection.join(reached);
-        }
-    })?;
-
-    let mut client = TcpStream::connect(address)?;
-    client.write_all(b"through the port")?;
-    client.shutdown(Shutdown::Write)?;
-    let mut answer = String::new();
-    client.read_to_string(&mut answer)?;
-    assert_eq!(answer, "through the port");
-    std::fs::remove_file(path)?;
-    Ok(())
-}
-```
-
-</details>
-
-### Forward a port of UDP
-
-```toml
-# datagrams.toml
-# Port 8745 of this machine leads to the server on port 8747, for UDP.
-[forwards.datagrams]
-listen = "127.0.0.1:8745"
-to = "127.0.0.1:8747"
-protocol = "udp"
-```
-
-A server that sends each datagram back in upper case, and a sender that asks until it is answered:
 
 ```python
 # shout.py
@@ -277,12 +154,26 @@ while True:
         pass
 ```
 
+The forward for UDP is not in the file: operations add it after the file. The command says where each forward listens, in the order of their names, and the pages are asked for again until they come.
+
 ```console
-$ python3 shout.py & server=$!
-$ port-forward serve datagrams.toml > /dev/null & forward=$!
+$ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & web=$!
+$ python3 served.py & socket=$!
+$ python3 shout.py & datagrams=$!
+$ until [ -S served.sock ]; do sleep 0.1; done
+$ port-forward serve forward.toml forwards.udp.listen=127.0.0.1:8745 forwards.udp.to=127.0.0.1:8747 forwards.udp.protocol=udp > forward.log & forward=$!
+$ until curl -sf -o page.html http://127.0.0.1:8739/; do sleep 0.1; done
+$ grep -c "Directory listing" page.html
+2
+$ until curl -sf http://127.0.0.1:8751/; do sleep 0.1; done
+from the socket
 $ python3 ask.py
 PING
-$ kill $server $forward
+$ grep listening forward.log
+listening on 127.0.0.1:8751
+listening on 127.0.0.1:8745/udp
+listening on 127.0.0.1:8739
+$ kill $web $socket $datagrams $forward
 ```
 
 <details>
@@ -290,16 +181,37 @@ $ kill $server $forward
 
 ```rust
 use std::error::Error;
-use std::net::UdpSocket;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use std::time::Duration;
 
-use port_forward::udp;
+use port_forward::{tcp, udp};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // A server that sends each datagram back in upper case.
+    // A web server stands here for a server that greets whoever connects.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let greeter = server.local_addr()?;
+    thread::spawn(move || {
+        if let Ok((mut connection, _)) = server.accept() {
+            let _ = connection.write_all(b"hello from the server\n");
+        }
+    });
+    // A server on a Unix socket, which sends back what it is sent.
+    let path = std::env::temp_dir().join(format!("port-forward-{}.sock", std::process::id()));
+    let server = UnixListener::bind(&path)?;
+    thread::spawn(move || {
+        for connection in server.incoming() {
+            let Ok(mut connection) = connection else { break };
+            let mut sent = Vec::new();
+            let _ = connection.read_to_end(&mut sent);
+            let _ = connection.write_all(&sent);
+        }
+    });
+    // A server of UDP that sends each datagram back in upper case.
     let server = UdpSocket::bind("127.0.0.1:0")?;
-    let served = server.local_addr()?;
+    let shouter = server.local_addr()?;
     thread::spawn(move || {
         let mut datagram = [0u8; 64];
         while let Ok((length, sender)) = server.recv_from(&mut datagram) {
@@ -307,26 +219,56 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    // Another port. Each of its senders is joined to that server through a
-    // socket of its own, until it has been quiet for two minutes. Up to
-    // 1024 of them are carried at the same time.
-    let socket = UdpSocket::bind("127.0.0.1:0")?;
-    let port = socket.local_addr()?;
+    // A port of TCP whose connections all go to the first server. Up to 16
+    // of them are carried at the same time.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let web = listener.local_addr()?;
+    let _web = tcp::serve(listener, 16, None, move |connection| {
+        if let Ok(server) = TcpStream::connect(greeter) {
+            connection.join(server);
+        }
+    })?;
+    // A port of TCP whose connections are joined to the Unix socket.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let socket = listener.local_addr()?;
+    let to = path.clone();
+    let _socket = tcp::serve(listener, 16, None, move |connection| {
+        if let Ok(reached) = UnixStream::connect(&to) {
+            connection.join(reached);
+        }
+    })?;
+    // A port of UDP. Each of its senders is joined to the server of UDP
+    // through a socket of its own, until it has been quiet for two
+    // minutes. Up to 1024 of them are carried at the same time.
+    let listener = UdpSocket::bind("127.0.0.1:0")?;
+    let datagrams = listener.local_addr()?;
     let quiet = Duration::from_secs(120);
-    let _serving = udp::serve(socket, 1024, quiet, move |connection| {
+    let _datagrams = udp::serve(listener, 1024, quiet, move |connection| {
         let toward = UdpSocket::bind("127.0.0.1:0");
-        if let Ok(toward) = toward.and_then(|socket| socket.connect(served).map(|()| socket)) {
+        if let Ok(toward) = toward.and_then(|socket| socket.connect(shouter).map(|()| socket)) {
             connection.join(toward);
         }
     })?;
 
+    let mut greeting = String::new();
+    TcpStream::connect(web)?.read_to_string(&mut greeting)?;
+    assert_eq!(greeting, "hello from the server\n");
+
+    let mut client = TcpStream::connect(socket)?;
+    client.write_all(b"through the port")?;
+    client.shutdown(Shutdown::Write)?;
+    let mut answer = String::new();
+    client.read_to_string(&mut answer)?;
+    assert_eq!(answer, "through the port");
+    std::fs::remove_file(path)?;
+
     let sender = UdpSocket::bind("127.0.0.1:0")?;
-    sender.send_to(b"ping", port)?;
+    sender.send_to(b"ping", datagrams)?;
     let mut answer = [0u8; 64];
     let (length, from) = sender.recv_from(&mut answer)?;
     assert_eq!(&answer[..length], b"PING");
     // The answer comes from the port that the sender wrote to.
-    assert_eq!(from, port);
+    assert_eq!(from, datagrams);
     Ok(())
 }
 ```
