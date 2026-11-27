@@ -1,8 +1,11 @@
-//! The `port-forward` command: listens at each address that a file names,
-//! and carries each connection to the address that the file names for it.
+//! The `port-forward` command: listens at each address that its
+//! description names, and carries each connection to the address that the
+//! description names for it.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
@@ -14,14 +17,14 @@ use std::thread;
 use std::time::Duration;
 
 use port_forward::{Connection, Serving, Stream, tcp, udp, unix};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
-/// What a file describes.
+/// What the command is given.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Serve {
-    /// What to carry, each from one address to another.
-    forwards: Vec<Forward>,
+    /// What to carry, each from one address to another, under a name.
+    forwards: BTreeMap<String, Forward>,
 }
 
 /// One address to listen on, and where its connections are carried to.
@@ -48,9 +51,8 @@ struct Forward {
     idle: Option<Duration>,
 }
 
-/// One end of a forward, as a file writes it.
-#[derive(Deserialize, Clone)]
-#[serde(from = "String")]
+/// One end of a forward, as a description writes it.
+#[derive(Clone)]
 enum Place {
     /// The path of a Unix socket, which starts with `/` or with `.`.
     Path(PathBuf),
@@ -58,13 +60,17 @@ enum Place {
     Address(String),
 }
 
-impl From<String> for Place {
-    fn from(written: String) -> Place {
-        if written.starts_with(['/', '.']) {
-            Place::Path(written.into())
-        } else {
-            Place::Address(written)
+impl<'de> Deserialize<'de> for Place {
+    fn deserialize<D: Deserializer<'de>>(data: D) -> Result<Place, D::Error> {
+        let (text, written) = cli_support::written(data)?;
+        if !text.starts_with(['/', '.']) {
+            return Ok(Place::Address(text));
         }
+        // The path of a socket that does not start at the root starts
+        // where it was written, so that a file can be moved with its
+        // sockets. It is kept without the `.` that such a path starts with.
+        let path = written.map_or_else(|| PathBuf::from(&text), |folder| folder.join(&text));
+        Ok(Place::Path(path.components().collect()))
     }
 }
 
@@ -77,22 +83,22 @@ enum Protocol {
     Udp,
 }
 
-/// The number of connections at once of a file that names none.
+/// The number of connections at once of a forward that names none.
 fn many() -> usize {
     1024
 }
 
-/// The limit on connecting of a file that names none.
+/// The limit on connecting of a forward that names none.
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 
-/// The quiet time of a file for UDP that names none: the shortest that a
+/// The quiet time of a forward of UDP that names none: the shortest that a
 /// connection of UDP should be kept for, by RFC 4787. A connection of TCP
-/// has an end of its own, and no quiet time unless the file names one.
+/// has an end of its own, and no quiet time unless the forward names one.
 const IDLE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
-    let failure = match cli_support::file("port-forward", "serve", env::args_os().skip(1)) {
-        Ok(file) => match start(&file) {
+    let failure = match cli_support::chain("port-forward", "serve", env::args_os().skip(1)) {
+        Ok(chain) => match start(&chain) {
             // The connections are carried on other threads, until the
             // command is killed.
             Ok(_serving) => loop {
@@ -106,27 +112,16 @@ fn main() -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Starts to serve what a file describes, all of it or none, and says
+/// Starts to serve what a chain describes, all of it or none, and says
 /// where it listens.
-fn start(file: &Path) -> Result<Vec<Serving>, Box<dyn Error>> {
-    let Serve { mut forwards } = cli_support::read(file)?;
-    let wrong = |what: String| format!("{}: {what}", file.display());
+fn start(chain: &[OsString]) -> Result<Vec<Serving>, Box<dyn Error>> {
+    let Serve { forwards } = cli_support::described(chain)?;
     if forwards.is_empty() {
-        return Err(wrong("`forwards` is empty".into()).into());
-    }
-    // The path of a socket that does not start at the root starts at the
-    // folder of the file, so that a file can be moved with its sockets.
-    let folder = cli_support::folder(file)?;
-    for Forward { listen, to, .. } in &mut forwards {
-        for place in [listen, to] {
-            if let Place::Path(path) = place {
-                // Without the `.` that a path beside the file starts with.
-                *path = folder.join(&path).components().collect();
-            }
-        }
+        return Err("`forwards` is empty".into());
     }
     // Every forward is checked before any is served.
-    for forward in &forwards {
+    for (name, forward) in &forwards {
+        let wrong = |what: String| format!("`forwards.{name}`: {what}");
         let Forward { listen, to, .. } = forward;
         let datagrams = matches!(forward.protocol, Protocol::Udp);
         if let Place::Address(to) = to
@@ -144,8 +139,8 @@ fn start(file: &Path) -> Result<Vec<Serving>, Box<dyn Error>> {
         }
     }
     // Every address is taken before any is served, so that the command
-    // serves all of the file or none of it.
-    let taken = forwards.into_iter().map(Taken::new);
+    // serves all that it is given or none of it.
+    let taken = forwards.into_values().map(Taken::new);
     let taken = taken.collect::<Result<Vec<Taken>, String>>()?;
     Ok(taken
         .into_iter()

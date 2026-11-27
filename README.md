@@ -44,11 +44,17 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and a command that does the plain case from a file. `port-forward serve <file>` listens at each address that a TOML file names, and carries each connection to the address that the file names for it, until it is killed.
+The crate is a library, and a command that does the plain case from a description. `port-forward serve` is followed by that description as a chain, which the `cli-support` crate reads: TOML files and operations on single keys, applied in order. It listens at each address that the description names, and carries each connection to the address that the description names for it, until it is killed.
 
-**The file** holds `[[forwards]]`, once for each address to listen on:
+```text
+port-forward serve forward.toml
+port-forward serve forward.toml ~forwards.web.to=127.0.0.1:9000
+port-forward serve forwards.db.listen=127.0.0.1:5432 forwards.db.to=db.example.com:5432
+```
 
-- `listen`: where to listen. It is an address, where the system chooses a free port when it is 0, or the path of a Unix socket, which starts with `/` or with `.`. A path that does not start at the root starts at the folder of the file. A socket that an earlier command left at the path is replaced, and anything else that is there is an error.
+**The description** holds a table `[forwards.<name>]` for each address to listen on, under a name that a later file or operation changes it by:
+
+- `listen`: where to listen. It is an address, where the system chooses a free port when it is 0, or the path of a Unix socket, which starts with `/` or with `.`. A path that does not start at the root starts where it is written: at the folder of the file that gives it, or where the command is typed when an operation gives it. A socket that an earlier command left at the path is replaced, and anything else that is there is an error.
 - `to`: where each connection is carried to: an address or a name, a colon and a port, such as `"192.0.2.7:5432"` or `"db.example.com:5432"`, or the path of a Unix socket, such as `"/run/app.sock"`. A name is looked up for each connection, so that it is followed when it changes, and each of its addresses is tried.
 - `protocol`: `"tcp"` or `"udp"`, for an address. Without this key it is `"tcp"`. A Unix socket carries a stream, so it goes with no `"udp"`.
 - `max_connections`: how many connections are carried at the same time. Without this key it is 1024.
@@ -59,7 +65,7 @@ A key that is none of these, or that is for the other protocol, is an error. So 
 
 **The command**
 
-- Prints where each forward listens, in the order of the file, then one line when a connection is joined to the other address, and one when it ends, with the bytes it carried each way. Each line starts with the address that its forward listens on, which `/udp` follows for UDP, then the number of the connection, counted for each forward:
+- Prints where each forward listens, in the order of their names, then one line when a connection is joined to the other address, and one when it ends, with the bytes it carried each way. Each line starts with the address that its forward listens on, which `/udp` follows for UDP, then the number of the connection, counted for each forward:
 
   ```text
   listening on 127.0.0.1:8080
@@ -71,9 +77,9 @@ A key that is none of these, or that is for the other protocol, is an error. So 
   ```
 
 - Ends every connection when it is killed.
-- Ends with 1 when it cannot serve what the file says.
+- Ends with 1 when it cannot serve what it is given.
 
-**What a file cannot say**, and only the library does:
+**What a description cannot say**, and only the library does:
 
 - Decide for each connection with a function of the caller: read what it asks for, answer it, join it to a destination of its own, or end it.
 - Serve a socket that exists already, such as one that listens in another network.
@@ -95,7 +101,7 @@ The servers are on the loopback, so the examples need no internet. The commands 
 ```toml
 # port.toml
 # Port 8739 of this machine leads to the web server on port 8741.
-[[forwards]]
+[forwards.web]
 listen = "127.0.0.1:8739"
 to = "127.0.0.1:8741"
 ```
@@ -154,7 +160,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```toml
 # unix.toml
 # Port 8751 of this machine leads to the socket beside this file.
-[[forwards]]
+[forwards.socket]
 listen = "127.0.0.1:8751"
 to = "./served.sock"
 ```
@@ -237,7 +243,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```toml
 # datagrams.toml
 # Port 8745 of this machine leads to the server on port 8747, for UDP.
-[[forwards]]
+[forwards.datagrams]
 listen = "127.0.0.1:8745"
 to = "127.0.0.1:8747"
 protocol = "udp"

@@ -8,7 +8,7 @@ description = "Serve a listening socket, and join each connection it accepts to 
 [features]
 default = ["command"]
 # The `port-forward` command, which carries the connections of one address to
-# another as a TOML file says.
+# another as its chain of files and operations says.
 command = ["dep:cli-support", "dep:humantime-serde", "dep:serde"]
 
 [[bin]]

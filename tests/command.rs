@@ -11,12 +11,13 @@ use std::thread;
 
 use test_support::trial::{self, Trial};
 
-/// Starts the command on a file that holds this text.
-fn start(name: &str, text: &str) -> Trial {
+/// Starts the command on a file that holds this text, followed by these
+/// operations.
+fn start(name: &str, text: &str, operations: &[&str]) -> Trial {
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("command-{name}.toml"));
     fs::write(&file, text).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_port-forward"));
-    trial::start(command.arg("serve").arg(&file)).unwrap()
+    trial::start(command.arg("serve").arg(&file).args(operations)).unwrap()
 }
 
 /// A TCP server that sends back in upper case the first bytes that its
@@ -52,15 +53,16 @@ fn ping(to: &str) -> String {
 /// then when each connection is joined to the other address, and what it
 /// carried each way when it ends. A connection that finds nothing at the
 /// other address is said too. The other address may be a name, which is
-/// looked up for each connection, and each of its addresses is tried.
+/// looked up for each connection, and each of its addresses is tried. The
+/// description is what a file and an operation leave together.
 #[test]
 fn it_says_where_it_listens_and_what_each_connection_carried() {
     let (to, serving) = shout_once();
     // A name that leads to this machine, over IPv6 first on many of them,
     // where this server does not listen.
     let to = format!("localhost:{}", to.port());
-    let file = format!("[[forwards]]\nlisten = \"127.0.0.1:0\"\nto = \"{to}\"\n");
-    let forward = start("carried", &file);
+    let file = "[forwards.web]\nlisten = \"127.0.0.1:0\"\nto = \"127.0.0.1:9\"\n";
+    let forward = start("carried", file, &[&format!("~forwards.web.to={to}")]);
     let line = || forward.line().expect("a line");
 
     let listening = line();
@@ -78,7 +80,8 @@ fn it_says_where_it_listens_and_what_each_connection_carried() {
     assert!(line().starts_with(&format!("{from} 2 unreachable: ")));
 }
 
-/// One file names several forwards, of TCP and of UDP. Each line says which
+/// One description names several forwards, of TCP and of UDP, each under a
+/// name. Each line says which
 /// one it is about, by the address it listens on. For UDP, a connection is
 /// all that one sender writes: it is joined at the sender's first datagram,
 /// and ends once it has been quiet for the time of the file.
@@ -98,14 +101,14 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
         }
     });
     let file = format!(
-        "[[forwards]]\nlisten = \"127.0.0.1:0\"\nto = \"{to}\"\n\n\
-         [[forwards]]\nlisten = \"127.0.0.1:0\"\nto = \"{datagrams_to}\"\n\
+        "[forwards.tcp]\nlisten = \"127.0.0.1:0\"\nto = \"{to}\"\n\n\
+         [forwards.udp]\nlisten = \"127.0.0.1:0\"\nto = \"{datagrams_to}\"\n\
          protocol = \"udp\"\nidle = \"300ms\"\n"
     );
-    let forward = start("several", &file);
+    let forward = start("several", &file, &[]);
     let line = || forward.line().expect("a line");
 
-    // In the order of the file.
+    // In the order of their names.
     let (first, second) = (line(), line());
     let from = first.strip_prefix("listening on ").expect("where");
     let datagrams = second.strip_prefix("listening on ").expect("where");
@@ -128,18 +131,24 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
 }
 
 /// A key that the description does not have, a destination that names no
-/// port, a key of the other protocol, a file with no forward, and an
-/// address that is taken each end the command. It says what is wrong, and
+/// port, a key of the other protocol, a description with no forward,
+/// forwards that are given as a list, and an address that is taken each
+/// end the command. It says what is wrong, and
 /// has served nothing: not even the forwards before the one that is wrong.
 #[test]
 fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
     let holder = TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = holder.local_addr().unwrap();
-    let free = "[[forwards]]\nlisten = \"127.0.0.1:0\"";
+    let free = "[forwards.free]\nlisten = \"127.0.0.1:0\"";
     let to = "to = \"127.0.0.1:9\"";
     for (name, text, said) in [
         ("key", format!("{free}\n{to}\nmax = 3\n"), "`max`"),
-        ("none", "forwards = []\n".to_owned(), "`forwards` is empty"),
+        ("none", "[forwards]\n".to_owned(), "`forwards` is empty"),
+        (
+            "listed",
+            format!("[[forwards]]\nlisten = \"127.0.0.1:0\"\n{to}\n"),
+            "a table with a name",
+        ),
         (
             "port",
             format!("{free}\nto = \"example.com\"\n"),
@@ -157,7 +166,7 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         ),
         (
             "taken",
-            format!("{free}\n{to}\n\n[[forwards]]\nlisten = \"{taken}\"\n{to}\n"),
+            format!("{free}\n{to}\n\n[forwards.taken]\nlisten = \"{taken}\"\n{to}\n"),
             &taken.to_string(),
         ),
         // Datagrams, toward the path of a Unix socket.
@@ -169,11 +178,11 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         // A path where something is that is no socket: this very file.
         (
             "held",
-            format!("[[forwards]]\nlisten = \"./command-held.toml\"\n{to}\n"),
+            format!("[forwards.held]\nlisten = \"./command-held.toml\"\n{to}\n"),
             "command-held.toml: ",
         ),
     ] {
-        let forward = start(name, &text);
+        let forward = start(name, &text, &[]);
         assert_eq!(forward.line(), None, "{name}");
         let (status, complaint) = forward.ended().expect("the command ends");
         assert_eq!(status, Some(1), "{name}");
@@ -204,8 +213,8 @@ fn either_end_of_a_forward_may_be_a_unix_socket() {
     });
     let file = folder.join("forward.toml");
     let text = format!(
-        "[[forwards]]\nlisten = \"./in.sock\"\nto = \"{to}\"\n\n\
-         [[forwards]]\nlisten = \"127.0.0.1:0\"\nto = \"./out.sock\"\n"
+        "[forwards.in]\nlisten = \"./in.sock\"\nto = \"{to}\"\n\n\
+         [forwards.out]\nlisten = \"127.0.0.1:0\"\nto = \"./out.sock\"\n"
     );
     fs::write(&file, text).unwrap();
     let start = || {
