@@ -97,8 +97,8 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
-    let failure = match cli_support::chain("port-forward", "serve", env::args_os().skip(1)) {
-        Ok(chain) => match start(&chain) {
+    let failure = match cli_support::chain("port-forward", &["serve"], env::args_os().skip(1)) {
+        Ok((_, chain)) => match start(&chain) {
             // The connections are carried on other threads, until the
             // command is killed.
             Ok(_serving) => loop {
