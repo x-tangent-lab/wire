@@ -62,7 +62,7 @@ enum Place {
 
 impl<'de> Deserialize<'de> for Place {
     fn deserialize<D: Deserializer<'de>>(data: D) -> Result<Place, D::Error> {
-        let (text, written) = cli_support::written(data)?;
+        let (text, written) = clic::written(data)?;
         if !text.starts_with(['/', '.']) {
             return Ok(Place::Address(text));
         }
@@ -97,7 +97,7 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
-    let failure = match cli_support::chain("port-forward", &["serve"], env::args_os().skip(1)) {
+    let failure = match clic::chain("port-forward", &["serve"], env::args_os().skip(1)) {
         Ok((_, chain)) => match start(&chain) {
             // The connections are carried on other threads, until the
             // command is killed.
@@ -115,7 +115,7 @@ fn main() -> ExitCode {
 /// Starts to serve what a chain describes, all of it or none, and says
 /// where it listens.
 fn start(chain: &[OsString]) -> Result<Vec<Serving>, Box<dyn Error>> {
-    let Serve { forwards } = cli_support::described(chain)?;
+    let Serve { forwards } = clic::described(chain)?;
     if forwards.is_empty() {
         return Err("`forwards` is empty".into());
     }
