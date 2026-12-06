@@ -44,7 +44,7 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and a command that does the plain case from a description. `port-forward serve` is followed by that description as a chain, which the `cli-support` crate reads: TOML files and operations on single keys, applied in order. It listens at each address that the description names, and carries each connection to the address that the description names for it, until it is killed.
+The crate is a library, and a command that does the plain case from a description. `port-forward serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It listens at each address that the description names, and carries each connection to the address that the description names for it, until it is killed.
 
 ```text
 port-forward serve forward.toml
