@@ -149,12 +149,11 @@ UDP allows a datagram to be lost, and these are:
 
 Each of these ends the command before it serves anything or leaves any socket on disk. What is wrong in a description is said after the file or the argument that wrote it, with the keys that lead to it and the line of a file.
 
-- No verb, or another one than `serve`: `usage: wire serve [<file> | <operation>]...`.
+- Unknown CLI options or unsupported config file extensions (exit 2).
 - A file that cannot be read.
-- A description without `forwards`.
-- A description whose `forwards` holds no forward: `` `forwards` is empty ``.
+- A description without `forwards`, or whose `forwards` is empty (`value must not be empty`).
 - Forwards that are written as a list. The message says that things that have keys are each written as a table with a name.
-- A key that the description does not have, beside `forwards` or in a forward. The message names the key, and the keys that may be there.
+- A key that the description does not have, beside `forwards` or in a forward. The message names the key.
 - A forward without `listen` or without `to`.
 - A `to` that is neither a path nor a host, a colon and a port from 1 to 65535 (including unbracketed IPv6 literals): `` `forwards.<name>`: `to` is `<text>`, which is not the path of a Unix socket, nor a host, a colon and a port ``.
 - A `protocol` that is neither `"tcp"` nor `"udp"`.
@@ -181,25 +180,22 @@ A program that uses the crate as a library can:
 
 The crate has one feature in `Cargo.toml`:
 
-- `command`, which is on by default, turns on the `wire` command, and with it the dependencies on `clic`, `humantime-serde` and `serde`.
+- `command`, which is on by default, turns on the `wire` command, and with it the dependencies on `clic` (1.0, zero-`serde`) and `humantime`.
 - Without it, the crate is the library, and depends on `libc` and `rustix` alone.
 
 ## The command
 
-The command has one verb, `serve`. `wire serve` is followed by its description as a chain, which the `clic` crate reads: any number of arguments, each a TOML file or an operation on a single key, applied from left to right. It listens at each address that the description names, and carries each connection to the address that the description names for it, until `SIGINT` or `SIGTERM`.
+The command has no subcommand and is driven by `clic` 1.0 (`#[derive(Clic)]` with `overrides = "both"`). Configuration merges from schema defaults, explicit `-c`/`--config <file>` files (`.toml` or `.json`, repeatable in order), `WIRE_CONFIG` / `WIRE_*` environment variables, and CLI overrides (`--forwards.web.to=...` or bare `forwards.web.to=...`), plus `--unset <path>` to remove inherited keys. It listens at each address that the configuration names, and carries each connection to the address named for it, until `SIGINT` or `SIGTERM`.
 
-**The chain**
+**Built-in flags**
 
-- A file is laid over what came before it. A table is merged with the table that has its key, key by key. Anything else takes the place of what was there.
-- An operation changes what one path holds. A path is the keys that lead to a value, joined by dots, such as `forwards.web.to`.
-- `forwards.web.to=127.0.0.1:9000` puts the value at the path.
-- With `+` before it, an operation puts the value there as something new. It is an error when something is at the path already.
-- With `~` before it, as in `~forwards.web.to=127.0.0.1:9000`, an operation puts the value there as a change. It is an error when nothing is at the path.
-- With `-` before a path and no value, as in `-forwards.web`, an operation removes what is at the path. It is an error when nothing is there.
-- The value of an operation is read as what its key takes: a text as it is typed, or a number. A value that is written in TOML is read as TOML.
-- An argument is an operation when what stands before its first `=`, or after its `-`, is a path. Anything else is a file. A file whose name looks like an operation is given with `./` before it.
-- The description is read once, when the command starts, from what the whole chain leaves. Operations alone can give it, with no file.
-- The command takes no option.
+- `-h`, `--help`: print help and exit 0.
+- `-V`, `--version`: print version and exit 0.
+- `-c`, `--config <file>`: load an explicit `.toml` or `.json` config file (repeatable).
+- `--unset <path>`: remove an inherited key or forward.
+- `--print-config [toml|json]`: print effective merged configuration with source provenance and exit 0.
+- `--print-default-config [toml|json]`: print the default configuration template and exit 0.
+- `--completions <bash|zsh|fish>`: emit shell completions and exit 0.
 
 **The description** holds a table `[forwards.<name>]` for each address to listen on, under a name that a later file or operation changes it by. `forwards` must be given, with one forward or more. Each forward has these keys and no other:
 
@@ -227,8 +223,9 @@ A time is written as in `"300ms"`, `"10s"` or `"2m"`.
 
 **How it ends**
 
-- With 0 on `SIGINT` or `SIGTERM`, after closing every listener, ending every active connection, printing final byte counts, and removing Unix socket files it created.
-- With 1 when it cannot serve what it is given: a verb that is missing or wrong, a chain that cannot be read, a description that is wrong, or a place that cannot be listened at.
+- With 0 on `--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`, or on `SIGINT`/`SIGTERM` after closing every listener, ending every active connection, printing final byte counts, and removing Unix socket files it created.
+- With 1 on configuration, validation, or bind errors.
+- With 2 on CLI usage errors (unknown flag or unsupported config extension).
 
 **What a description cannot say**, and only the library does:
 
@@ -279,6 +276,7 @@ Every test uses real sockets. The tests of the command need the feature `command
 
 ## Decisions
 
+- **Upgraded to `clic` 1.0 as a root command.** On 6 December 2026 the owner approved upgrading from `clic` 0.1.0 to `clic` 1.0.0 as a root command (no `serve` subcommand, keeping top-level `[forwards.<name>]` in TOML/JSON config files), replacing `serde`/`humantime-serde` with `#[derive(Clic)]` + `humantime`, supporting both `--path=val` and bare `path=val` overrides, `--unset`, `WIRE_*` env vars, and built-in `--help`/`--version`/`--print-config`/`--completions`.
 - **Single `epoll` loop + `splice(2)` data plane with decoupled handoff.** On 6 December 2026 the owner approved evolving the API (the project is early and no longer frozen) to replace the 2-threads-per-stream / 1-thread-per-UDP-session blocking design with a single `epoll` loop per served socket, zero-copy `splice(2)` via a shared pipe, an O(1)-hot-path idle heap, a cached worker pool for synchronous decision functions, stream `prepend`, UDP `first()`/`to()`, upfront CLI `listen` + IPv6 `to` validation, and clean `SIGINT`/`SIGTERM` shutdown removing Unix sockets created by the command (checked by device + inode).
 - **A library and a command.** The crate does a job, so it is both. The command does the job from a description that holds what the library is given, and can do nothing that the library cannot. The owner's decision of 25 November 2026.
 - **An independent library.** Another project could use it, so it is a solution of its own, with its own tests, and it knows nothing of the projects that use it. The owner's rule, in `AGENTS.md`.
@@ -294,9 +292,6 @@ Every test uses real sockets. The tests of the command need the feature `command
 
 Not confirmed by the owner:
 
-- The sign `~` for the operation that only changes what is there. The owner asked for the operation and has not objected to the sign.
-- A value that is typed in an operation is read as what its key takes, and as TOML when it is written as TOML.
-- `~` needs the exact path to be there, so it refuses a key that an earlier file left to its default.
 - Things under names are taken in the order of their names, which is the order of the forwards here.
 - The keys of a description kept the word `forwards` when the crate was renamed.
 

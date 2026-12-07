@@ -1,5 +1,6 @@
 //! The `wire` command, run as a user runs it: what it prints for each
-//! connection, what it refuses to serve, and how it shuts down cleanly.
+//! connection, what it refuses to serve, its `clic` flags and config formats,
+//! and how it shuts down cleanly.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -13,13 +14,13 @@ use trial::Trial;
 
 mod trial;
 
-/// Starts the command on a file that holds this text, followed by these
-/// operations.
-fn start(name: &str, text: &str, operations: &[&str]) -> Trial {
+/// Starts the command on a TOML file that holds this text, followed by extra
+/// CLI arguments.
+fn start(name: &str, text: &str, args: &[&str]) -> Trial {
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("command-{name}.toml"));
     fs::write(&file, text).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_wire"));
-    trial::start(command.arg("serve").arg(&file).args(operations)).unwrap()
+    trial::start(command.arg("-c").arg(&file).args(args)).unwrap()
 }
 
 /// A TCP server that sends back in upper case the first bytes that its
@@ -55,8 +56,8 @@ fn ping(to: &str) -> String {
 /// then when each connection is joined to the other address, and what it
 /// carried each way when it ends. A connection that finds nothing at the
 /// other address is said too. The other address may be a name, which is
-/// looked up for each connection, and each of its addresses is tried. The
-/// description is what a file and an operation leave together.
+/// looked up for each connection, and each of its addresses is tried. CLI
+/// overrides merge on top of `-c` files.
 #[test]
 fn it_says_where_it_listens_and_what_each_connection_carried() {
     let (to, serving) = shout_once();
@@ -64,7 +65,7 @@ fn it_says_where_it_listens_and_what_each_connection_carried() {
     // where this server does not listen.
     let to = format!("localhost:{}", to.port());
     let file = "[forwards.web]\nlisten = \"127.0.0.1:0\"\nto = \"127.0.0.1:9\"\n";
-    let forward = start("carried", file, &[&format!("~forwards.web.to={to}")]);
+    let forward = start("carried", file, &[&format!("--forwards.web.to={to}")]);
     let line = || forward.line().expect("a line");
 
     let listening = line();
@@ -132,6 +133,64 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
     assert_eq!(line(), format!("{from} 1 ended sent 4 received 5"));
 }
 
+/// JSON config files, bare `key=value` overrides, `--unset`, built-in
+/// `--help`/`--print-config` meta-flags, and exit code 2 on CLI usage errors
+/// all work via `clic` 1.0.
+#[test]
+fn supports_json_config_unset_bare_overrides_and_meta_flags() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let json = dir.join("command-meta.json");
+    fs::write(
+        &json,
+        r#"{
+            "forwards": {
+                "old": { "listen": "127.0.0.1:0", "to": "127.0.0.1:9" },
+                "web": { "listen": "127.0.0.1:0", "to": "127.0.0.1:9" }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // `--print-config` with `--unset` and bare override exits 0 and shows provenance.
+    let output = Command::new(env!("CARGO_BIN_EXE_wire"))
+        .arg("-c")
+        .arg(&json)
+        .args(["--unset", "forwards.old", "forwards.web.to=127.0.0.1:8080"])
+        .arg("--print-config")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(!printed.contains("[forwards.old]"), "{printed}");
+    assert!(printed.contains("[forwards.web]"), "{printed}");
+    assert!(printed.contains("127.0.0.1:8080"), "{printed}");
+    assert!(printed.contains("protocol = \"tcp\""), "{printed}");
+
+    // `--help` exits 0.
+    let help = Command::new(env!("CARGO_BIN_EXE_wire"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("--forwards")
+    );
+
+    // Unknown CLI option exits 2 (usage error).
+    let bad = Command::new(env!("CARGO_BIN_EXE_wire"))
+        .arg("--no-such-flag")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8(bad.stderr)
+            .unwrap()
+            .contains("--no-such-flag")
+    );
+}
+
 /// A key that the description does not have, a destination that names no
 /// port (including an unbracketed IPv6 literal), a malformed `listen`, a key
 /// of the other protocol, a description with no forward, forwards given as a
@@ -148,7 +207,7 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
 
     for (name, text, said) in [
         ("key", format!("{free}\n{to}\nmax = 3\n"), "`max`"),
-        ("none", "[forwards]\n".to_owned(), "`forwards` is empty"),
+        ("none", "[forwards]\n".to_owned(), "must not be empty"),
         (
             "listed",
             format!("[[forwards]]\nlisten = \"127.0.0.1:0\"\n{to}\n"),
@@ -244,7 +303,7 @@ fn either_end_of_a_forward_may_be_a_unix_socket() {
     fs::write(&file, text).unwrap();
     let start = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wire"));
-        trial::start(command.arg("serve").arg(&file)).unwrap()
+        trial::start(command.arg("-c").arg(&file)).unwrap()
     };
     let forward = start();
     let line = || forward.line().expect("a line");
@@ -302,7 +361,7 @@ fn sigterm_ends_connections_removes_sockets_and_exits_zero() {
     let text = format!("[forwards.in]\nlisten = \"./in.sock\"\nto = \"{to}\"\n");
     fs::write(&file, text).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_wire"));
-    let forward = trial::start(command.arg("serve").arg(&file)).unwrap();
+    let forward = trial::start(command.arg("-c").arg(&file)).unwrap();
 
     let from = sock.display().to_string();
     assert_eq!(forward.line(), Some(format!("listening on {from}")));
