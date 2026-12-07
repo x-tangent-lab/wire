@@ -1,5 +1,5 @@
 //! The `wire` command, run as a user runs it: what it prints for each
-//! connection, and what it refuses to serve.
+//! connection, what it refuses to serve, and how it shuts down cleanly.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -83,10 +83,10 @@ fn it_says_where_it_listens_and_what_each_connection_carried() {
 }
 
 /// One description names several forwards, of TCP and of UDP, each under a
-/// name. Each line says which
-/// one it is about, by the address it listens on. For UDP, a connection is
-/// all that one sender writes: it is joined at the sender's first datagram,
-/// and ends once it has been quiet for the time of the file.
+/// name. Each line says which one it is about, by the address it listens on.
+/// For UDP, a connection is all that one sender writes: it is joined at the
+/// sender's first datagram, and ends once it has been quiet for the time of
+/// the file.
 #[test]
 fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
     let (to, _serving) = shout_once();
@@ -133,16 +133,19 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
 }
 
 /// A key that the description does not have, a destination that names no
-/// port, a key of the other protocol, a description with no forward,
-/// forwards that are given as a list, and an address that is taken each
-/// end the command. It says what is wrong, and
-/// has served nothing: not even the forwards before the one that is wrong.
+/// port (including an unbracketed IPv6 literal), a malformed `listen`, a key
+/// of the other protocol, a description with no forward, forwards given as a
+/// list, and an address that is taken each end the command before anything
+/// is served or created on disk.
 #[test]
 fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
     let holder = TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = holder.local_addr().unwrap();
     let free = "[forwards.free]\nlisten = \"127.0.0.1:0\"";
     let to = "to = \"127.0.0.1:9\"";
+    let never_created = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-never-created.sock");
+    let _ = fs::remove_file(&never_created);
+
     for (name, text, said) in [
         ("key", format!("{free}\n{to}\nmax = 3\n"), "`max`"),
         ("none", "[forwards]\n".to_owned(), "`forwards` is empty"),
@@ -157,6 +160,19 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
             "`to` is `example.com`",
         ),
         (
+            "ipv6-no-port",
+            format!("{free}\nto = \"::1\"\n"),
+            "`to` is `::1`",
+        ),
+        (
+            "bad-listen",
+            format!(
+                "[forwards.a]\nlisten = \"./command-never-created.sock\"\n{to}\n\n\
+                 [forwards.b]\nlisten = \"not-an-address\"\n{to}\n"
+            ),
+            "`forwards.b`: `listen` is `not-an-address`",
+        ),
+        (
             "protocol",
             format!("{free}\n{to}\nprotocol = \"sctp\"\n"),
             "`sctp`",
@@ -168,7 +184,10 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         ),
         (
             "taken",
-            format!("{free}\n{to}\n\n[forwards.taken]\nlisten = \"{taken}\"\n{to}\n"),
+            format!(
+                "[forwards.a]\nlisten = \"./command-never-created.sock\"\n{to}\n\n\
+                 [forwards.taken]\nlisten = \"{taken}\"\n{to}\n"
+            ),
             &taken.to_string(),
         ),
         // Datagrams, toward the path of a Unix socket.
@@ -190,11 +209,15 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         assert_eq!(status, Some(1), "{name}");
         assert!(complaint.contains(said), "{name}: {complaint}");
     }
+    assert!(
+        !never_created.exists(),
+        "failed startup must not leave a Unix socket behind"
+    );
 }
 
 /// Either end of a forward may be a Unix socket, which the file names by
 /// its path. A path that does not start at the root starts at the folder of
-/// the file. A socket that an earlier command left at a path is replaced.
+/// the file. A socket left after a `SIGKILL` is replaced by the next run.
 #[test]
 fn either_end_of_a_forward_may_be_a_unix_socket() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-unix");
@@ -248,10 +271,62 @@ fn either_end_of_a_forward_may_be_a_unix_socket() {
     assert_eq!(line(), format!("{from_tcp} 1 joined"));
     assert_eq!(line(), format!("{from_tcp} 1 ended sent 4 received 5"));
 
-    // The command is killed, and leaves its socket. The next one takes the
-    // place again.
+    // Killed with SIGKILL, it leaves its socket; the next run replaces it.
     drop(forward);
     assert!(inside.exists());
     let again = start();
     assert_eq!(again.line(), Some(format!("listening on {from}")));
+}
+
+/// On `SIGTERM`, the command ends every active connection, prints its final
+/// byte counts, removes Unix socket files it created, and exits with 0.
+#[test]
+fn sigterm_ends_connections_removes_sockets_and_exits_zero() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-sigterm");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let sock = folder.join("in.sock");
+
+    // Server that reads one message, replies, and holds the connection open.
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = server.local_addr().unwrap();
+    thread::spawn(move || {
+        let (mut connection, _) = server.accept().unwrap();
+        let mut buf = [0u8; 4];
+        connection.read_exact(&mut buf).unwrap();
+        connection.write_all(b"PONG!").unwrap();
+        let _ = connection.read_to_end(&mut Vec::new());
+    });
+
+    let file = folder.join("forward.toml");
+    let text = format!("[forwards.in]\nlisten = \"./in.sock\"\nto = \"{to}\"\n");
+    fs::write(&file, text).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(command.arg("serve").arg(&file)).unwrap();
+
+    let from = sock.display().to_string();
+    assert_eq!(forward.line(), Some(format!("listening on {from}")));
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+    client.write_all(b"ping").unwrap();
+    let mut reply = [0u8; 5];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"PONG!");
+    assert_eq!(forward.line(), Some(format!("{from} 1 joined")));
+
+    forward.terminate();
+
+    assert_eq!(
+        forward.line(),
+        Some(format!("{from} 1 ended sent 4 received 5"))
+    );
+    assert_eq!(forward.line(), None);
+    let (status, complaint) = forward.ended().expect("command exits cleanly");
+    assert_eq!(status, Some(0), "{complaint}");
+    assert!(complaint.is_empty(), "{complaint}");
+    assert!(
+        !sock.exists(),
+        "Unix socket should be removed on clean stop"
+    );
+    assert!(matches!(client.read(&mut [0u8; 8]), Ok(0) | Err(_)));
 }

@@ -36,5 +36,5 @@ required-features = ["command"]
 clic = { workspace = true, features = ["chain"], optional = true }
 humantime-serde = { workspace = true, optional = true }
 libc = { workspace = true }
-rustix = { workspace = true, features = ["event"] }
+rustix = { workspace = true, features = ["event", "pipe"] }
 serde = { workspace = true, features = ["derive"], optional = true }
