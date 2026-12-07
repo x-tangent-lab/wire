@@ -1,6 +1,6 @@
-//! UDP: serves a socket on a single `epoll` loop with `recvmmsg(2)` batching,
-//! and joins the datagrams of each sender to the socket that the caller's
-//! function opens for them.
+//! UDP: serves a socket on a single `epoll` loop with `recvmmsg(2)` and
+//! `sendmmsg(2)` batching, and joins the datagrams of each sender to the
+//! socket that the caller's function opens for them.
 //!
 //! UDP has no connections, so one is made of all the datagrams that one
 //! sender writes to one address of the socket. It starts with the first of
@@ -20,7 +20,7 @@ use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
 use rustix::io::Errno;
 
 use crate::bridge::WAKE;
-use crate::datagram::{self, LONGEST, RecvBatch};
+use crate::datagram::{self, RecvBatch, ReplyBatch};
 use crate::idle::{self, Deadlines};
 use crate::socket;
 use crate::workers::Workers;
@@ -37,9 +37,9 @@ const SOCKET: u64 = 1;
 /// destination reply sockets.
 const INCOMING_ROUNDS: usize = 4;
 
-/// Maximum reply datagrams read from one destination socket per `epoll`
-/// event.
-const REPLY_BATCH: usize = 64;
+/// Maximum `recvmmsg` reply rounds read from one destination socket per
+/// `epoll` event before yielding to other sessions.
+const REPLY_ROUNDS: usize = 4;
 
 /// Maximum `epoll` events pulled per wait call.
 const EVENT_BATCH: usize = 64;
@@ -219,7 +219,7 @@ pub fn serve(
             by_ends: HashMap::new(),
             sessions: HashMap::new(),
             incoming: RecvBatch::new(),
-            reply_buf: vec![0u8; LONGEST],
+            replies: ReplyBatch::new(),
             inbox,
             workers,
         };
@@ -266,6 +266,13 @@ impl Inbox {
     }
 }
 
+enum ReplyStep {
+    Done,
+    Retry,
+    FlushMore,
+    End,
+}
+
 struct Session {
     ends: Ends,
     state: State,
@@ -301,7 +308,7 @@ struct Engine<F> {
     by_ends: HashMap<Ends, u64>,
     sessions: HashMap<u64, Session>,
     incoming: RecvBatch,
-    reply_buf: Vec<u8>,
+    replies: ReplyBatch,
     inbox: Arc<Inbox>,
     workers: Workers<Connection, F>,
 }
@@ -338,16 +345,21 @@ where
             for event in events.drain(..) {
                 match event.data.u64() {
                     WAKE => {
+                        self.flush_replies();
                         self.wake.drain_events();
                         if self.wake.is_stopped() {
                             break;
                         }
                         self.process_inbox(&mut commands);
                     }
-                    SOCKET => self.receive_incoming(),
+                    SOCKET => {
+                        self.flush_replies();
+                        self.receive_incoming();
+                    }
                     token => self.receive_answer(token - 1),
                 }
             }
+            self.flush_replies();
         }
         self.shutdown(&mut commands);
     }
@@ -615,53 +627,114 @@ where
     }
 
     fn receive_answer(&mut self, id: u64) {
-        let Some(socket) = self.socket.as_ref() else {
+        if self.socket.is_none() {
             return;
-        };
+        }
         let mut end_session = false;
-        if let Some(session) = self.sessions.get_mut(&id)
-            && let State::Open {
-                dest,
-                sent,
-                received,
-                max_bytes,
-                last,
-                ..
-            } = &mut session.state
-        {
-            let (from, to) = session.ends;
-            for _ in 0..REPLY_BATCH {
-                match dest.recv(&mut self.reply_buf) {
-                    Ok(length) => {
-                        let len = length as u64;
-                        if max_bytes.is_some_and(|cap| {
-                            sent.saturating_add(*received).saturating_add(len) > cap
-                        }) {
-                            end_session = true;
-                            break;
-                        }
-                        let answer = self.reply_buf.get(..length).unwrap_or_default();
-                        if datagram::send(socket, answer, from, to).is_ok() {
-                            *received += len;
-                            self.counters.add_received(len);
-                            if max_bytes.is_some_and(|cap| sent.saturating_add(*received) >= cap) {
-                                end_session = true;
+        for _ in 0..REPLY_ROUNDS {
+            if self.replies.is_full() {
+                self.flush_replies();
+            }
+            let outcome = {
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return;
+                };
+                let (from, to) = session.ends;
+                let State::Open {
+                    dest,
+                    sent,
+                    received,
+                    max_bytes,
+                    last,
+                    ..
+                } = &mut session.state
+                else {
+                    return;
+                };
+                match self.replies.recv_into(dest) {
+                    Ok(range) => {
+                        let now = Instant::now();
+                        let mut queued = 0u64;
+                        let mut hit_limit = false;
+                        for slot in range {
+                            let len = self.replies.slot_len(slot) as u64;
+                            if max_bytes.is_some_and(|cap| {
+                                sent.saturating_add(*received)
+                                    .saturating_add(queued)
+                                    .saturating_add(len)
+                                    > cap
+                            }) {
+                                hit_limit = true;
+                                break;
+                            }
+                            self.replies.commit(slot, id, from, to);
+                            queued += len;
+                            *last = now;
+                            if max_bytes.is_some_and(|cap| {
+                                sent.saturating_add(*received).saturating_add(queued) >= cap
+                            }) {
+                                hit_limit = true;
                                 break;
                             }
                         }
-                        *last = Instant::now();
+                        if hit_limit {
+                            ReplyStep::End
+                        } else if self.replies.is_full() {
+                            ReplyStep::FlushMore
+                        } else {
+                            ReplyStep::Done
+                        }
                     }
-                    Err(error) if not_now(&error) => break,
+                    Err(error) if not_now(&error) => ReplyStep::Done,
                     // The network's word on an earlier datagram ends nothing.
-                    Err(error) if network_word(&error) => {}
-                    Err(_) => {
-                        end_session = true;
-                        break;
-                    }
+                    Err(error) if network_word(&error) => ReplyStep::Retry,
+                    Err(_) => ReplyStep::End,
+                }
+            };
+            match outcome {
+                ReplyStep::Done => break,
+                ReplyStep::Retry => continue,
+                ReplyStep::FlushMore => self.flush_replies(),
+                ReplyStep::End => {
+                    end_session = true;
+                    break;
                 }
             }
         }
         if end_session {
+            self.flush_replies();
+            self.finish(id);
+        }
+    }
+
+    fn flush_replies(&mut self) {
+        if self.replies.is_empty() {
+            return;
+        }
+        let Some(socket) = self.socket.as_ref() else {
+            self.replies.clear();
+            return;
+        };
+        let sessions = &mut self.sessions;
+        let counters = &self.counters;
+        let mut hit_limit: Vec<u64> = Vec::new();
+        self.replies.flush(socket, |id, len| {
+            if let Some(session) = sessions.get_mut(&id)
+                && let State::Open {
+                    sent,
+                    received,
+                    max_bytes,
+                    ..
+                } = &mut session.state
+            {
+                *received += len;
+                counters.add_received(len);
+                if max_bytes.is_some_and(|cap| sent.saturating_add(*received) >= cap) {
+                    hit_limit.push(id);
+                }
+            }
+        });
+        for id in hit_limit {
             self.finish(id);
         }
     }
@@ -716,6 +789,7 @@ where
     }
 
     fn shutdown(&mut self, commands: &mut Vec<Command>) {
+        self.replies.clear();
         if let Some(socket) = self.socket.take() {
             if self.socket_armed {
                 let _ = epoll::delete(&self.epoll, &socket);

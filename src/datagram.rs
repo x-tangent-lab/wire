@@ -1,4 +1,4 @@
-//! Batched UDP datagram reception (`recvmmsg`) and sending (`sendmsg`) with
+//! Batched UDP datagram reception (`recvmmsg`) and sending (`sendmmsg`) with
 //! local-address tracking (`IP_PKTINFO` / `IPV6_RECVPKTINFO`).
 //!
 //! A socket that is bound to every address of a machine receives datagrams
@@ -10,6 +10,7 @@
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::ptr;
 
@@ -18,7 +19,7 @@ use crate::socket;
 /// More bytes than a datagram of UDP can carry.
 pub(crate) const LONGEST: usize = 65536;
 
-/// Maximum datagrams pulled in one `recvmmsg(2)` call.
+/// Maximum datagrams moved in one `recvmmsg(2)` or `sendmmsg(2)` call.
 pub(crate) const BATCH: usize = 16;
 
 /// Room for the message that carries a local address, of either family,
@@ -57,28 +58,36 @@ impl RecvBatch {
     /// how many arrived.
     pub(crate) fn receive(&mut self, socket: &UdpSocket) -> io::Result<usize> {
         let base_data = self.data.as_mut_ptr();
+        let base_names = self.names.as_mut_ptr();
+        let base_controls = self.controls.as_mut_ptr();
+        let base_iovecs = self.iovecs.as_mut_ptr();
+        let base_headers = self.headers.as_mut_ptr();
         for i in 0..BATCH {
-            // SAFETY: `i * LONGEST` stays within `self.data` (`BATCH * LONGEST`).
-            self.iovecs[i] = libc::iovec {
-                iov_base: unsafe { base_data.add(i * LONGEST) }.cast(),
-                iov_len: LONGEST,
-            };
-            let hdr = &mut self.headers[i].msg_hdr;
-            hdr.msg_name = ptr::from_mut(&mut self.names[i]).cast();
-            hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            hdr.msg_iov = ptr::from_mut(&mut self.iovecs[i]);
-            hdr.msg_iovlen = 1;
-            hdr.msg_control = self.controls[i].0.as_mut_ptr().cast();
-            hdr.msg_controllen = self.controls[i].0.len();
-            hdr.msg_flags = 0;
-            self.headers[i].msg_len = 0;
+            // SAFETY: `i < BATCH` and every backing vector was allocated with
+            // capacity and length `BATCH` (`BATCH * LONGEST` for `data`).
+            unsafe {
+                *base_iovecs.add(i) = libc::iovec {
+                    iov_base: base_data.add(i * LONGEST).cast(),
+                    iov_len: LONGEST,
+                };
+                let hdr = &mut (*base_headers.add(i)).msg_hdr;
+                hdr.msg_name = base_names.add(i).cast();
+                hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                hdr.msg_iov = base_iovecs.add(i);
+                hdr.msg_iovlen = 1;
+                hdr.msg_control = (*base_controls.add(i)).0.as_mut_ptr().cast();
+                hdr.msg_controllen = (*base_controls.add(i)).0.len();
+                hdr.msg_flags = 0;
+                (*base_headers.add(i)).msg_len = 0;
+            }
         }
         // SAFETY: every header points into `self.data`, `self.names`,
-        // `self.iovecs`, and `self.controls`, all live for the whole call.
+        // `self.iovecs`, and `self.controls`, all live and unaliased for the
+        // duration of the call.
         let count = unsafe {
             libc::recvmmsg(
                 socket.as_raw_fd(),
-                self.headers.as_mut_ptr(),
+                base_headers,
                 BATCH as libc::c_uint,
                 libc::MSG_DONTWAIT,
                 ptr::null_mut(),
@@ -96,6 +105,193 @@ impl RecvBatch {
         let from = socket::socket_addr(&self.names[index])?;
         let to = extract_local_address(&mmsg.msg_hdr);
         Some((payload, from, to))
+    }
+}
+
+/// Routing and accounting metadata for one queued reply datagram.
+#[derive(Clone, Copy)]
+struct ReplyMeta {
+    session_id: u64,
+    to: SocketAddr,
+    from: Option<IpAddr>,
+    len: usize,
+}
+
+/// Pre-allocated slab for receiving replies from connected destination sockets
+/// via `recvmmsg(2)` and sending them back through the served socket in a
+/// single `sendmmsg(2)` call with per-message `IP_PKTINFO` / `IPV6_RECVPKTINFO`.
+pub(crate) struct ReplyBatch {
+    data: Vec<u8>,
+    names: Vec<libc::sockaddr_storage>,
+    controls: Vec<Control>,
+    iovecs: Vec<libc::iovec>,
+    headers: Vec<libc::mmsghdr>,
+    meta: Vec<ReplyMeta>,
+}
+
+impl ReplyBatch {
+    pub(crate) fn new() -> ReplyBatch {
+        // SAFETY: `sockaddr_storage`, `iovec`, and `mmsghdr` are plain C POD
+        // structs for which zero is a valid representation.
+        let names = vec![unsafe { mem::zeroed() }; BATCH];
+        let iovecs = vec![unsafe { mem::zeroed() }; BATCH];
+        let headers = vec![unsafe { mem::zeroed() }; BATCH];
+        ReplyBatch {
+            data: vec![0u8; BATCH * LONGEST],
+            names,
+            controls: vec![Control([0; 64]); BATCH],
+            iovecs,
+            headers,
+            meta: Vec::with_capacity(BATCH),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.meta.is_empty()
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.meta.len() >= BATCH
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.meta.clear();
+    }
+
+    /// Receives up to the remaining free slots directly from a connected
+    /// destination socket using `recvmmsg(2)` and returns the filled slot
+    /// range. The caller must call [`commit`](Self::commit) for each slot to
+    /// include in the next [`flush`](Self::flush).
+    pub(crate) fn recv_into(&mut self, dest: &UdpSocket) -> io::Result<Range<usize>> {
+        let start = self.meta.len();
+        let avail = BATCH.saturating_sub(start);
+        if avail == 0 {
+            return Ok(start..start);
+        }
+        let base_data = self.data.as_mut_ptr();
+        let base_iovecs = self.iovecs.as_mut_ptr();
+        let base_headers = self.headers.as_mut_ptr();
+        for i in start..BATCH {
+            // SAFETY: `i < BATCH` and every backing vector has length `BATCH`
+            // (`BATCH * LONGEST` for `data`).
+            unsafe {
+                *base_iovecs.add(i) = libc::iovec {
+                    iov_base: base_data.add(i * LONGEST).cast(),
+                    iov_len: LONGEST,
+                };
+                let mut hdr: libc::msghdr = mem::zeroed();
+                hdr.msg_iov = base_iovecs.add(i);
+                hdr.msg_iovlen = 1;
+                (*base_headers.add(i)).msg_hdr = hdr;
+                (*base_headers.add(i)).msg_len = 0;
+            }
+        }
+        // SAFETY: `headers[start..BATCH]` and the iovecs/data regions they
+        // reference remain live and unaliased for the whole call.
+        let count = unsafe {
+            libc::recvmmsg(
+                dest.as_raw_fd(),
+                base_headers.add(start),
+                avail as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                ptr::null_mut(),
+            )
+        };
+        let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
+        Ok(start..start + count)
+    }
+
+    /// Returns the byte length of the reply received into `slot`.
+    pub(crate) fn slot_len(&self, slot: usize) -> usize {
+        (self.headers[slot].msg_len as usize).min(LONGEST)
+    }
+
+    /// Commits a received slot into the outgoing `sendmmsg(2)` batch.
+    pub(crate) fn commit(
+        &mut self,
+        slot: usize,
+        session_id: u64,
+        to: SocketAddr,
+        from: Option<IpAddr>,
+    ) {
+        debug_assert_eq!(slot, self.meta.len());
+        let len = self.slot_len(slot);
+        self.meta.push(ReplyMeta {
+            session_id,
+            to,
+            from,
+            len,
+        });
+    }
+
+    /// Sends all committed replies through `socket` using `sendmmsg(2)` and
+    /// calls `on_sent(session_id, bytes)` for each datagram accepted by the
+    /// kernel.
+    pub(crate) fn flush(&mut self, socket: &UdpSocket, mut on_sent: impl FnMut(u64, u64)) {
+        let total = self.meta.len();
+        if total == 0 {
+            return;
+        }
+        let base_data = self.data.as_ptr();
+        let base_names = self.names.as_mut_ptr();
+        let base_controls = self.controls.as_mut_ptr();
+        let base_iovecs = self.iovecs.as_mut_ptr();
+        let base_headers = self.headers.as_mut_ptr();
+        for (i, meta) in self.meta.iter().enumerate() {
+            let (name, name_len) = socket::raw_sockaddr(meta.to);
+            // SAFETY: `i < total <= BATCH`, `meta.len <= LONGEST`, and all
+            // backing slices are pre-allocated and stay at fixed addresses.
+            unsafe {
+                *base_iovecs.add(i) = libc::iovec {
+                    iov_base: base_data.add(i * LONGEST).cast_mut().cast(),
+                    iov_len: meta.len,
+                };
+                *base_names.add(i) = name;
+                let mut hdr: libc::msghdr = mem::zeroed();
+                hdr.msg_name = base_names.add(i).cast();
+                hdr.msg_namelen = name_len;
+                hdr.msg_iov = base_iovecs.add(i);
+                hdr.msg_iovlen = 1;
+                if let Some(from) = meta.from {
+                    write_local_address(&mut hdr, base_controls.add(i), from);
+                }
+                (*base_headers.add(i)).msg_hdr = hdr;
+                (*base_headers.add(i)).msg_len = 0;
+            }
+        }
+
+        let mut offset = 0usize;
+        while offset < total {
+            // SAFETY: `headers[offset..total]` and every payload/name/control
+            // buffer they reference remain live for the duration of the call.
+            let sent = unsafe {
+                libc::sendmmsg(
+                    socket.as_raw_fd(),
+                    base_headers.add(offset),
+                    (total - offset) as libc::c_uint,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if sent > 0 {
+                let sent = sent as usize;
+                for meta in &self.meta[offset..offset + sent] {
+                    on_sent(meta.session_id, meta.len as u64);
+                }
+                offset += sent;
+            } else if sent == 0 {
+                break;
+            } else {
+                let error = io::Error::last_os_error();
+                match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => break,
+                    // Skip a single failing datagram (e.g. EPERM/ENETUNREACH)
+                    // so remaining senders in the batch still get their replies.
+                    _ => offset += 1,
+                }
+            }
+        }
+        self.meta.clear();
     }
 }
 
@@ -151,42 +347,26 @@ fn extract_local_address(message: &libc::msghdr) -> Option<IpAddr> {
     to
 }
 
-/// Sends one datagram to `to`, from this local address of the socket when
-/// one is given.
-pub(crate) fn send(
-    socket: &UdpSocket,
-    datagram: &[u8],
-    to: SocketAddr,
-    from: Option<IpAddr>,
-) -> io::Result<usize> {
-    let Some(from) = from else {
-        return socket.send_to(datagram, to);
-    };
-    let (mut name, name_length) = socket::raw_sockaddr(to);
-    // SAFETY: every field is a number or a pointer, for which zero is a
-    // value.
-    let mut message: libc::msghdr = unsafe { mem::zeroed() };
-    let mut control = Control([0; 64]);
-    let mut piece = libc::iovec {
-        iov_base: datagram.as_ptr().cast_mut().cast(),
-        iov_len: datagram.len(),
-    };
-    message.msg_name = ptr::from_mut(&mut name).cast();
-    message.msg_namelen = name_length;
-    message.msg_iov = &raw mut piece;
-    message.msg_iovlen = 1;
-    message.msg_control = control.0.as_mut_ptr().cast();
-    // SAFETY: the one header is written inside `control`, which has room for
-    // it and for what it carries: the length is set to exactly that first.
-    // What it carries is written as bytes, since it may not be aligned.
+/// Writes an `IP_PKTINFO` or `IPV6_PKTINFO` control message into `control`
+/// and attaches it to `message`.
+///
+/// # Safety
+///
+/// `control` must point to a valid, exclusively accessible `Control` buffer
+/// that outlives `message`.
+unsafe fn write_local_address(message: &mut libc::msghdr, control: *mut Control, from: IpAddr) {
+    // SAFETY: `control` is a valid aligned 64-byte buffer, which is larger
+    // than `CMSG_SPACE(sizeof(in6_pktinfo))`.
     unsafe {
+        *control = Control([0; 64]);
+        message.msg_control = (*control).0.as_mut_ptr().cast();
         match from {
             IpAddr::V4(from) => {
                 let mut about: libc::in_pktinfo = mem::zeroed();
                 about.ipi_spec_dst.s_addr = u32::from(from).to_be();
                 let size = size_of::<libc::in_pktinfo>() as libc::c_uint;
                 message.msg_controllen = libc::CMSG_SPACE(size) as usize;
-                let header = libc::CMSG_FIRSTHDR(&raw const message);
+                let header = libc::CMSG_FIRSTHDR(ptr::from_ref(message));
                 (*header).cmsg_level = libc::IPPROTO_IP;
                 (*header).cmsg_type = libc::IP_PKTINFO;
                 (*header).cmsg_len = libc::CMSG_LEN(size) as usize;
@@ -197,7 +377,7 @@ pub(crate) fn send(
                 about.ipi6_addr.s6_addr = from.octets();
                 let size = size_of::<libc::in6_pktinfo>() as libc::c_uint;
                 message.msg_controllen = libc::CMSG_SPACE(size) as usize;
-                let header = libc::CMSG_FIRSTHDR(&raw const message);
+                let header = libc::CMSG_FIRSTHDR(ptr::from_ref(message));
                 (*header).cmsg_level = libc::IPPROTO_IPV6;
                 (*header).cmsg_type = libc::IPV6_PKTINFO;
                 (*header).cmsg_len = libc::CMSG_LEN(size) as usize;
@@ -205,9 +385,4 @@ pub(crate) fn send(
             }
         }
     }
-    // SAFETY: the message points at `name`, `datagram` and `control`, which
-    // live through the call, with the sizes they have. Nothing is written to
-    // the datagram.
-    let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const message, 0) };
-    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }
