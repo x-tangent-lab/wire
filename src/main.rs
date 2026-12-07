@@ -1,11 +1,10 @@
-//! The `wire` command: listens at each address that its description names,
-//! and carries each connection to the address that the description names for
-//! it, until interrupted or terminated.
+//! The `wire` command: listens at each address that its configuration names,
+//! and carries each connection to the address named for it, until
+//! interrupted or terminated.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::mem;
@@ -16,46 +15,62 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clic::{Clic, Outcome, ParseOptions, Written};
 use rustix::io::Errno;
-use serde::{Deserialize, Deserializer};
 use wire::{Connection, Serving, Stream, tcp, udp, unix};
 
-/// What the command is given.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Serve sockets and forward each connection to another address.
+#[derive(Clic)]
+#[clic(name = "wire", version, overrides = "both")]
 struct Serve {
-    /// What to carry, each from one address to another, under a name.
+    /// Named forwards, each mapping a listening place to a destination.
+    #[clic(non_empty)]
     forwards: BTreeMap<String, Forward>,
 }
 
 /// One address to listen on, and where its connections are carried to.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clic)]
 struct Forward {
-    /// Where to listen: an address, where the system chooses the port when
-    /// it is 0, or the path of a Unix socket.
-    listen: Place,
-    /// Where each connection is carried to: an address or a name, a colon
-    /// and a port, or the path of a Unix socket. A name is looked up for
-    /// each connection.
-    to: Place,
-    #[serde(default)]
+    /// Where to listen: an IP address with a port (0 chooses a free port),
+    /// or the path of a Unix socket starting with `/` or `.`.
+    listen: Written,
+    /// Where each connection is carried to: an IPv4 address, bracketed IPv6
+    /// address, or host name with a port, or the path of a Unix socket.
+    to: Written,
+    /// Protocol for an IP listening address (`tcp` or `udp`).
+    #[clic(default = Protocol::Tcp)]
     protocol: Protocol,
-    /// How many connections are carried at the same time.
-    #[serde(default = "many")]
+    /// Maximum number of connections carried at the same time.
+    #[clic(default = 1024)]
     max_connections: usize,
-    /// For TCP, how long the other address may take to accept a connection.
-    #[serde(default, with = "humantime_serde")]
-    connect_limit: Option<Duration>,
-    /// How long a connection may be quiet before it ends.
-    #[serde(default, with = "humantime_serde")]
-    idle: Option<Duration>,
+    /// For TCP, how long the destination may take to accept a connection
+    /// (default `10s`).
+    connect_limit: Option<Span>,
+    /// How long a connection may be quiet before it ends (default `2m` for
+    /// UDP, none for streams).
+    idle: Option<Span>,
 }
 
-/// One end of a forward, as a description writes it.
+/// A human-readable duration, such as `"300ms"`, `"10s"`, or `"2m"`.
+#[derive(Clone, Copy)]
+struct Span(Duration);
+
+impl FromStr for Span {
+    type Err = humantime::DurationError;
+
+    fn from_str(text: &str) -> Result<Span, Self::Err> {
+        humantime::parse_duration(text).map(Span)
+    }
+}
+
+clic::impl_value_from_str!(Span, "duration");
+
+/// One end of a forward, classified as a Unix socket path or a network
+/// address.
 #[derive(Clone)]
 enum Place {
     /// The path of a Unix socket, which starts with `/` or with `.`.
@@ -64,32 +79,24 @@ enum Place {
     Address(String),
 }
 
-impl<'de> Deserialize<'de> for Place {
-    fn deserialize<D: Deserializer<'de>>(data: D) -> Result<Place, D::Error> {
-        let (text, written) = clic::written(data)?;
-        if !text.starts_with(['/', '.']) {
-            return Ok(Place::Address(text));
+impl Place {
+    fn from_written(written: &Written) -> Place {
+        if !written.text.starts_with(['/', '.']) {
+            return Place::Address(written.text.clone());
         }
-        // The path of a socket that does not start at the root starts
-        // where it was written, so that a file can be moved with its
-        // sockets. It is kept without the `.` that such a path starts with.
-        let path = written.map_or_else(|| PathBuf::from(&text), |folder| folder.join(&text));
-        Ok(Place::Path(path.components().collect()))
+        // A path that does not start at the root starts where it was written,
+        // so that a config file can be moved with its sockets. Collecting
+        // components strips any leading `.`.
+        let path = written.resolve();
+        Place::Path(path.components().collect())
     }
 }
 
 /// What is carried.
-#[derive(Deserialize, Default, Clone, Copy)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clic, Clone, Copy)]
 enum Protocol {
-    #[default]
     Tcp,
     Udp,
-}
-
-/// The number of connections at once of a forward that names none.
-fn many() -> usize {
-    1024
 }
 
 /// The limit on connecting of a forward that names none.
@@ -101,13 +108,25 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
-    let chain = match clic::chain("wire", &["serve"], env::args_os().skip(1)) {
-        Ok((_, chain)) => chain,
-        Err(usage) => {
-            eprintln!("wire: {usage}");
-            return ExitCode::FAILURE;
+    let parsed = match Serve::parse_with(
+        env::args_os().skip(1),
+        env::vars_os(),
+        ParseOptions::default(),
+    ) {
+        Ok(Outcome::Run(parsed)) => parsed,
+        Ok(Outcome::Exit { stdout, code }) => {
+            let _ = io::stdout().write_all(stdout.as_bytes());
+            let _ = io::stdout().flush();
+            return ExitCode::from(code);
+        }
+        Err(error) => {
+            eprintln!("wire: {error}");
+            return ExitCode::from(error.exit_code());
         }
     };
+    for warning in &parsed.warnings {
+        eprintln!("wire: {warning}");
+    }
     // Block SIGINT and SIGTERM before any serving thread is spawned so every
     // thread inherits the mask and this thread catches them via `signalfd`.
     let signals = match watch_stop_signals() {
@@ -117,7 +136,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let running = match start(&chain) {
+    let running = match start(parsed.value) {
         Ok(running) => running,
         Err(error) => {
             eprintln!("wire: {error}");
@@ -133,7 +152,7 @@ fn main() -> ExitCode {
 
 /// Active servings and the Unix socket files created for them.
 ///
-/// Field order matters: `servings` drop before `sockets`.
+/// Field order matters: `_servings` drop before `_sockets`.
 struct Running {
     _servings: Vec<Serving>,
     _sockets: Vec<SocketFile>,
@@ -157,11 +176,14 @@ impl Drop for SocketFile {
     }
 }
 
-/// A forward whose fields have been validated and whose listen place is
-/// parsed, ready to be bound.
+/// A validated forward ready to bind and serve.
 struct Checked {
     listen: Listen,
-    forward: Forward,
+    to: Place,
+    protocol: Protocol,
+    max_connections: usize,
+    connect_limit: Option<Duration>,
+    idle: Option<Duration>,
 }
 
 enum Listen {
@@ -169,19 +191,17 @@ enum Listen {
     Address(SocketAddr),
 }
 
-/// Starts to serve what a chain describes, all of it or none, and says
-/// where it listens.
-fn start(chain: &[OsString]) -> Result<Running, Box<dyn Error>> {
-    let Serve { forwards } = clic::described(chain)?;
-    if forwards.is_empty() {
-        return Err("`forwards` is empty".into());
-    }
+/// Starts to serve every configured forward, all of it or none, and prints
+/// where each listens.
+fn start(serve: Serve) -> Result<Running, Box<dyn Error>> {
     // Every forward is checked before any place is taken.
-    let mut checked = Vec::with_capacity(forwards.len());
-    for (name, forward) in forwards {
+    let mut checked = Vec::with_capacity(serve.forwards.len());
+    for (name, forward) in serve.forwards {
         let wrong = |what: String| format!("`forwards.{name}`: {what}");
+        let listen_place = Place::from_written(&forward.listen);
+        let to = Place::from_written(&forward.to);
         let datagrams = matches!(forward.protocol, Protocol::Udp);
-        if let Place::Address(to) = &forward.to
+        if let Place::Address(to) = &to
             && !names_a_port(to)
         {
             let takes = "is not the path of a Unix socket, nor a host, a colon and a port";
@@ -192,15 +212,15 @@ fn start(chain: &[OsString]) -> Result<Running, Box<dyn Error>> {
         }
         if datagrams
             && matches!(
-                (&forward.listen, &forward.to),
+                (&listen_place, &to),
                 (Place::Path(_), _) | (_, Place::Path(_))
             )
         {
             let stream = "a Unix socket carries a stream here, which UDP is not";
             return Err(wrong(stream.into()).into());
         }
-        let listen = match &forward.listen {
-            Place::Path(path) => Listen::Path(path.clone()),
+        let listen = match listen_place {
+            Place::Path(path) => Listen::Path(path),
             Place::Address(written) => {
                 let addr: SocketAddr = written
                     .parse()
@@ -208,7 +228,14 @@ fn start(chain: &[OsString]) -> Result<Running, Box<dyn Error>> {
                 Listen::Address(addr)
             }
         };
-        checked.push(Checked { listen, forward });
+        checked.push(Checked {
+            listen,
+            to,
+            protocol: forward.protocol,
+            max_connections: forward.max_connections,
+            connect_limit: forward.connect_limit.map(|s| s.0),
+            idle: forward.idle.map(|s| s.0),
+        });
     }
     // Every address is taken before any is served, so that the command
     // serves all that it is given or none of it.
@@ -250,26 +277,25 @@ fn names_a_port(to: &str) -> bool {
 
 /// A forward whose place to listen at is taken, and not served yet.
 enum Taken {
-    Tcp(TcpListener, Forward),
-    Udp(UdpSocket, Forward),
-    Unix(UnixListener, SocketFile, Forward),
+    Tcp(TcpListener, Checked),
+    Udp(UdpSocket, Checked),
+    Unix(UnixListener, SocketFile, Checked),
 }
 
 impl Taken {
     /// Takes the place that a forward listens at.
     fn new(checked: Checked) -> Result<Taken, String> {
-        let Checked { listen, forward } = checked;
-        Ok(match listen {
-            Listen::Path(path) => {
+        Ok(match checked.listen {
+            Listen::Path(ref path) => {
                 let taken = |error: io::Error| format!("{}: {error}", path.display());
-                let (listener, file) = listen_at(&path).map_err(taken)?;
-                Taken::Unix(listener, file, forward)
+                let (listener, file) = listen_at(path).map_err(taken)?;
+                Taken::Unix(listener, file, checked)
             }
             Listen::Address(addr) => {
                 let taken = |error: io::Error| format!("{addr}: {error}");
-                match forward.protocol {
-                    Protocol::Tcp => Taken::Tcp(TcpListener::bind(addr).map_err(taken)?, forward),
-                    Protocol::Udp => Taken::Udp(UdpSocket::bind(addr).map_err(taken)?, forward),
+                match checked.protocol {
+                    Protocol::Tcp => Taken::Tcp(TcpListener::bind(addr).map_err(taken)?, checked),
+                    Protocol::Udp => Taken::Udp(UdpSocket::bind(addr).map_err(taken)?, checked),
                 }
             }
         })
@@ -312,7 +338,7 @@ impl Taken {
                 let to = forward.to;
                 let each = move |connection: udp::Connection| {
                     let number = connection.number();
-                    // A file whose datagrams go to a path was refused.
+                    // A description whose datagrams go to a path was refused.
                     let reached = match &to {
                         Place::Address(to) => toward(to),
                         Place::Path(_) => Err(io::ErrorKind::Unsupported.into()),

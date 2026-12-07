@@ -45,12 +45,13 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and a command that does the plain case from a description. `wire serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It listens at each address that the description names, and carries each connection to the address that the description names for it, until interrupted (`SIGINT`) or terminated (`SIGTERM`).
+The crate is a library, and a command that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI overrides, powered by `clic` 1.0. It listens at each address that the configuration names, and carries each connection to the address named for it, until interrupted (`SIGINT`) or terminated (`SIGTERM`).
 
 ```text
-wire serve forward.toml
-wire serve forward.toml ~forwards.web.to=127.0.0.1:9000
-wire serve forwards.db.listen=127.0.0.1:5432 forwards.db.to=db.example.com:5432
+wire -c forward.toml
+wire -c forward.toml --forwards.web.to=127.0.0.1:9000
+wire forwards.db.listen=127.0.0.1:5432 forwards.db.to=db.example.com:5432
+wire -c forward.toml --unset forwards.web --print-config
 ```
 
 **The description** holds a table `[forwards.<name>]` for each address to listen on, under a name that a later file or operation changes it by:
@@ -77,15 +78,16 @@ A key that is none of these, or that is for the other protocol, is an error. So 
   127.0.0.1:8080 2 unreachable: Connection refused (os error 111)
   ```
 
+- Built-in flags from `clic`: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
 - On `SIGINT` or `SIGTERM`, closes every listener, ends every active connection, prints their final byte counts, removes Unix socket files it created, and exits with 0.
-- Ends with 1 when it cannot serve what it is given.
+- Ends with 1 on configuration, validation, or bind errors, and with 2 on CLI usage errors.
 
 **What a description cannot say**, and only the library does:
 
 - Decide for each connection with a function of the caller: read what it asks for, inspect the first UDP datagram or local IP, answer it, prepend already-read bytes, join it to a destination of its own, or end it.
 - Serve a socket that exists already, such as one that listens in another network.
 
-**In a build**, the command comes with the feature `command`, which is on by default. Without it, the crate is the library and depends on `libc` and `rustix` alone.
+**In a build**, the command comes with the feature `command`, which is on by default (depending on `clic` and `humantime`, with no `serde`). Without it, the crate is the library and depends on `libc` and `rustix` alone.
 
 ## Requirements
 
@@ -155,14 +157,14 @@ while True:
         pass
 ```
 
-The forward for UDP is not in the file: operations add it after the file. The command says where each forward listens, in the order of their names, and the pages are asked for again until they come.
+The forward for UDP is not in the file: CLI overrides add it after `-c forward.toml`. The command says where each forward listens, in the order of their names, and the pages are asked for again until they come.
 
 ```console
 $ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & web=$!
 $ python3 served.py & socket=$!
 $ python3 shout.py & datagrams=$!
 $ until [ -S served.sock ]; do sleep 0.1; done
-$ wire serve forward.toml forwards.udp.listen=127.0.0.1:8745 forwards.udp.to=127.0.0.1:8747 forwards.udp.protocol=udp > forward.log & forward=$!
+$ wire -c forward.toml forwards.udp.listen=127.0.0.1:8745 forwards.udp.to=127.0.0.1:8747 forwards.udp.protocol=udp > forward.log & forward=$!
 $ until curl -sf -o page.html http://127.0.0.1:8739/; do sleep 0.1; done
 $ grep -c "Directory listing" page.html
 2
