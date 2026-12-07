@@ -71,7 +71,14 @@ Root command driven by `clic` 1.0 (`#[derive(Clic)]`, `overrides = "both"`).
 - `-q`, `--quiet`: suppress normal stdout output (`clic::Verbosity`).
 - `--format text|json`: plain text lines (default) or NDJSON events (`clic::Format`).
 - `--drain <duration>`: on `SIGINT`/`SIGTERM`, gracefully drain all forwards concurrently for up to `<duration>` before force-closing.
+- `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `add`, `drop`, `list`, and `stats` commands (also allows starting with zero initial forwards).
 - Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (`.toml` or `.json`, repeatable), `--unset <path>`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`.
+
+**Live reload (`SIGHUP`) & control socket**
+
+- `SIGHUP` reloads `-c`/`--config` (or `WIRE_CONFIG`) files only. When no config file was given at startup, `SIGHUP` logs `SIGHUP ignored: no config file was given` to `stderr` and changes nothing.
+- On config-file reload: unchanged forwards stay untouched; target/limit-only changes hot-swap in place via `RwLock<Route>` with zero listener downtime; new forwards are bound upfront before mutating anything; removed config forwards stop/drain; listener-setting changes rebind; control-added forwards are preserved; invalid configs or bind failures leave all running forwards untouched.
+- `--control <path>` runs on the main thread's `poll` loop alongside `signalfd` with a 2-second client timeout, an 8 KiB line limit, `0o600` permissions, and inode-checked cleanup on exit. Supports `add <name> <key=value>...`, `drop <name> [drain=<duration>]`, `list`, and `stats [name]`.
 
 **`[forwards.<name>]` keys**
 
@@ -109,11 +116,13 @@ Root command driven by `clic` 1.0 (`#[derive(Clic)]`, `overrides = "both"`).
 - `src/vsock.rs`: pure-`libc` Linux `AF_VSOCK` `Addr`, `VsockListener`, `VsockStream`, `Connection`, and `serve`.
 - `src/datagram.rs`: pre-allocated `recvmmsg(2)` batch receiver and `IP_PKTINFO`/`IPV6_RECVPKTINFO` sender.
 - `src/udp.rs`: single-`epoll` UDP server with `recvmmsg` batching, per-connection limits, `stats`, `drain`, `bind_reuseport`, and `connect_from`.
-- `src/main.rs`: `wire` CLI via `clic` 1.0 (`Verbosity`, `Format`, `--drain`, `workers`, `source`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
+- `src/main.rs`: `wire` CLI via `clic` 1.0 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, `workers`, `source`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
+- `src/control.rs`: CLI-only owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
 - `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `trial/mod.rs`.
 
 ## Decisions
 
+- **`SIGHUP` config reload + optional `--control` Unix socket.** On 6 December 2026 the owner approved adding both `SIGHUP` reload (explicitly reloading `-c` config files only, ignoring with a clear notice when no config file was given) and an optional `--control <path>` (`0o600`) Unix socket for dynamic `add`/`drop`/`list`/`stats` commands in dynamic environments.
 - **Full L4 transport feature set (zero new dependencies).** On 6 December 2026 the owner approved adding graceful `drain`, live `Stats`, per-connection `idle`/`max_duration`/`max_bytes`/`keepalive`, standalone `Bridge`, Linux `AF_VSOCK` streams, `SO_REUSEPORT` multi-core workers, UDP `recvmmsg` batching, outbound `source` bind IP, and CLI `-q`/`--format json`/`--drain`.
 - **Upgraded to `clic` 1.0 as a root command.** Replaces `serde`/`humantime-serde` with `#[derive(Clic)]` + `humantime`, keeping top-level `[forwards.<name>]`.
 - **Single `epoll` loop + `splice(2)` data plane with decoupled handoff.** O(1) threads and buffers per served socket with synchronous caller decision functions on a cached worker pool.
