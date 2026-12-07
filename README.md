@@ -60,7 +60,17 @@ wire -c forward.toml --unset forwards.web --print-config
 - `-q`, `--quiet`: suppress normal stdout event lines.
 - `--format text|json`: print human-readable lines (`text`, default) or NDJSON event objects (`json`).
 - `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and let active connections finish for up to `<duration>` before force-closing them.
+- `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `add`, `drop`, `list`, and `stats` commands (allows starting with zero initial forwards).
 - Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
+
+**Live reload (`SIGHUP`) & control socket (`--control`)**
+
+- **`SIGHUP` reloads `-c`/`--config` files only:** when started with one or more config files, `SIGHUP` re-parses them (with the original startup environment and CLI overrides), hot-swaps target/limit changes in place with zero listener downtime, adds new forwards, drops removed config forwards, and leaves control-added forwards untouched. Invalid configs or bind errors are logged to `stderr` while keeping all running forwards alive. If no config file was given at startup, `SIGHUP` prints `SIGHUP ignored: no config file was given` and changes nothing.
+- **`--control <path>` line protocol** (usable with `nc -U`, `socat`, or any Unix socket client):
+  - `add <name> listen=<place> to=<target> [<key>=<value>...]` → `ok <name> <place>` or `err <reason>`
+  - `drop <name> [drain=<duration>]` → `ok <name>` or `err <reason>`
+  - `list` → `ok <count>` followed by `<name> <place> -> <to>` lines
+  - `stats [name]` → `ok <count>` followed by `<name> active=<n> accepted=<n> joined=<n> sent=<n> received=<n>` lines
 
 **The description** holds a table `[forwards.<name>]` for each address to listen on:
 

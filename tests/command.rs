@@ -510,3 +510,233 @@ fn json_format_quiet_workers_source_limits_and_drain() {
     assert_eq!(qforward.line(), None);
     assert_eq!(qforward.ended().unwrap().0, Some(0));
 }
+
+/// A simple tagged TCP echo server replying `<tag>:<payload>`.
+fn tagged_server(tag: &'static str) -> SocketAddr {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in server.incoming().flatten() {
+            thread::spawn(move || {
+                let mut stream = stream;
+                let mut got = String::new();
+                if stream.read_to_string(&mut got).is_ok() {
+                    let _ = stream.write_all(format!("{tag}:{got}").as_bytes());
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Reserves a currently free loopback port for a test.
+fn free_addr() -> SocketAddr {
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap()
+}
+
+/// `SIGHUP` reloads `-c` config files: hot-swaps targets with zero listener
+/// downtime, adds new forwards, drops removed ones, and keeps running if the
+/// edited config is invalid.
+#[test]
+fn sighup_reloads_config_file_and_survives_invalid_reload() {
+    let backend_a = tagged_server("A");
+    let backend_b = tagged_server("B");
+    let web_addr = free_addr();
+    let drop_addr = free_addr();
+    let extra_addr = free_addr();
+
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-sighup.toml");
+    fs::write(
+        &file,
+        format!(
+            "[forwards.dropme]\nlisten = \"{drop_addr}\"\nto = \"{backend_a}\"\n\n\
+             [forwards.web]\nlisten = \"{web_addr}\"\nto = \"{backend_a}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(cmd.arg("-c").arg(&file)).unwrap();
+    assert_eq!(forward.line(), Some(format!("listening on {drop_addr}")));
+    assert_eq!(forward.line(), Some(format!("listening on {web_addr}")));
+
+    assert_eq!(ping(&web_addr.to_string()), "A:ping");
+    let _ = forward.line(); // joined
+    let _ = forward.line(); // ended
+    assert_eq!(ping(&drop_addr.to_string()), "A:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+
+    // Update config: hot-swap `web` -> backend_b, drop `dropme`, add `extra`.
+    fs::write(
+        &file,
+        format!(
+            "[forwards.extra]\nlisten = \"{extra_addr}\"\nto = \"{backend_b}\"\n\n\
+             [forwards.web]\nlisten = \"{web_addr}\"\nto = \"{backend_b}\"\n"
+        ),
+    )
+    .unwrap();
+    forward.reload();
+    assert_eq!(forward.line(), Some(format!("listening on {extra_addr}")));
+    assert_eq!(forward.line(), Some("reloaded".to_owned()));
+
+    assert_eq!(ping(&web_addr.to_string()), "B:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+    assert_eq!(ping(&extra_addr.to_string()), "B:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+    assert_eq!(
+        TcpStream::connect(drop_addr).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+
+    // Corrupt config file and send SIGHUP: running forwards stay alive.
+    fs::write(&file, "[forwards.broken\n").unwrap();
+    forward.reload();
+    thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(ping(&web_addr.to_string()), "B:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+
+    forward.terminate();
+    let (status, stderr) = forward.ended().expect("exits cleanly");
+    assert_eq!(status, Some(0));
+    assert!(stderr.contains("reload failed"), "{stderr}");
+}
+
+/// Without any `-c` config file, `SIGHUP` prints a clear notice on stderr
+/// and leaves running forwards untouched.
+#[test]
+fn sighup_without_config_file_prints_notice_and_keeps_serving() {
+    let backend = tagged_server("CLI");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(cmd.args([
+        "forwards.web.listen=127.0.0.1:0".to_owned(),
+        format!("forwards.web.to={backend}"),
+    ]))
+    .unwrap();
+    let listening = forward.line().expect("listening");
+    let addr = listening.strip_prefix("listening on ").unwrap().to_owned();
+
+    forward.reload();
+    thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(ping(&addr), "CLI:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+
+    forward.terminate();
+    let (status, stderr) = forward.ended().expect("exits cleanly");
+    assert_eq!(status, Some(0));
+    assert!(
+        stderr.contains("SIGHUP ignored: no config file was given"),
+        "{stderr}"
+    );
+}
+
+/// `--control` allows starting with zero forwards, enforces `0o600`
+/// permissions, supports `add`/`drop`/`list`/`stats`, rejects invalid
+/// requests cleanly, and removes its socket file on `SIGTERM`.
+#[test]
+fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-control");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let ctl_path = folder.join("wire.ctl");
+
+    let backend = tagged_server("CTL");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(cmd.arg("--control").arg(&ctl_path)).unwrap();
+
+    // Wait for control socket to appear and verify owner-only 0o600 mode.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ctl_path.exists() && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mode = fs::symlink_metadata(&ctl_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let ctl = UnixStream::connect(&ctl_path).unwrap();
+    let mut reader = BufReader::new(ctl.try_clone().unwrap());
+    let mut writer = ctl;
+    let ask_ctl =
+        |reader: &mut BufReader<UnixStream>, writer: &mut UnixStream, req: &str| -> String {
+            writeln!(writer, "{req}").unwrap();
+            writer.flush().unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            line
+        };
+
+    // Empty initially.
+    assert_eq!(ask_ctl(&mut reader, &mut writer, "list"), "ok 0\n");
+
+    // Add a forward dynamically.
+    let added = ask_ctl(
+        &mut reader,
+        &mut writer,
+        &format!("add web listen=127.0.0.1:0 to={backend}"),
+    );
+    let place = added
+        .strip_prefix("ok web ")
+        .expect(&added)
+        .trim()
+        .to_owned();
+    assert_eq!(forward.line(), Some(format!("listening on {place}")));
+
+    // Duplicate name rejected.
+    let dup = ask_ctl(
+        &mut reader,
+        &mut writer,
+        &format!("add web listen=127.0.0.1:0 to={backend}"),
+    );
+    assert!(dup.starts_with("err forward `web` already exists"), "{dup}");
+
+    // Unknown command rejected.
+    assert!(ask_ctl(&mut reader, &mut writer, "nope").starts_with("err unknown command"));
+
+    // Send traffic through the dynamically added forward.
+    assert_eq!(ping(&place), "CTL:ping");
+    assert_eq!(forward.line(), Some(format!("{place} 1 joined")));
+    assert_eq!(
+        forward.line(),
+        Some(format!("{place} 1 ended sent 4 received 8"))
+    );
+
+    // `list` shows it.
+    assert_eq!(ask_ctl(&mut reader, &mut writer, "list"), "ok 1\n");
+    let mut row = String::new();
+    reader.read_line(&mut row).unwrap();
+    assert_eq!(row, format!("web {place} -> {backend}\n"));
+
+    // `stats web` shows exact counters.
+    assert_eq!(ask_ctl(&mut reader, &mut writer, "stats web"), "ok 1\n");
+    row.clear();
+    reader.read_line(&mut row).unwrap();
+    assert_eq!(row, "web active=0 accepted=1 joined=1 sent=4 received=8\n");
+
+    // Drop the forward dynamically and verify the port closes.
+    assert_eq!(ask_ctl(&mut reader, &mut writer, "drop web"), "ok web\n");
+    assert!(ask_ctl(&mut reader, &mut writer, "drop web").starts_with("err unknown forward"));
+    assert_eq!(
+        TcpStream::connect(&place).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    drop((reader, writer));
+
+    forward.terminate();
+    let (status, complaint) = forward.ended().expect("exits cleanly");
+    assert_eq!(status, Some(0), "{complaint}");
+    assert!(
+        !ctl_path.exists(),
+        "control socket should be removed on stop"
+    );
+}

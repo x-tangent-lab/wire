@@ -1,10 +1,16 @@
 //! The `wire` command: listens at each address that its configuration names,
-//! and carries each connection to the address named for it, until
-//! interrupted or terminated.
+//! carries each connection to the address named for it, reloads `-c` config
+//! files on `SIGHUP`, optionally accepts dynamic `add`/`drop`/`list`/`stats`
+//! commands over a `--control` Unix socket, and shuts down cleanly on
+//! `SIGINT` or `SIGTERM`.
+
+mod control;
 
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::mem;
@@ -18,16 +24,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use clic::{Clic, Format, LogLevel, Outcome, ParseOptions, Verbosity, Written};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 use wire::tcp::Keepalive;
 use wire::vsock::{self, VsockListener, VsockStream};
-use wire::{Connection, Serving, Stream, tcp, udp, unix};
+use wire::{Connection, Serving, Stats, Stream, tcp, udp, unix};
+
+use crate::control::ControlServer;
 
 /// Serve sockets and forward each connection to another address.
 #[derive(Clic)]
@@ -40,44 +49,46 @@ struct Serve {
     format: Format,
     /// Gracefully drain active connections for up to this duration on SIGINT/SIGTERM.
     drain: Option<Span>,
+    /// Optional Unix control socket (`0o600`) for dynamic add/drop/list/stats commands.
+    control: Option<clic::Path>,
     /// Named forwards, each mapping a listening place to a destination.
-    #[clic(non_empty)]
+    #[clic(default)]
     forwards: BTreeMap<String, Forward>,
 }
 
 /// One address to listen on, and where its connections are carried to.
 #[derive(Clic)]
-struct Forward {
+pub(crate) struct Forward {
     /// Listening IP:port, Unix socket path (`/` or `.`), or `vsock://<cid>:<port>`.
-    listen: Written,
+    pub(crate) listen: Written,
     /// Destination host:port, Unix socket path (`/` or `.`), or `vsock://<cid>:<port>`.
-    to: Written,
+    pub(crate) to: Written,
     /// Protocol for an IP listening address (`tcp` or `udp`).
     #[clic(default = Protocol::Tcp)]
-    protocol: Protocol,
+    pub(crate) protocol: Protocol,
     /// Maximum number of connections carried at the same time.
     #[clic(default = 1024)]
-    max_connections: usize,
+    pub(crate) max_connections: usize,
     /// Independent `SO_REUSEPORT` serving loops for a TCP or UDP listener.
     #[clic(default = 1, min = 1)]
-    workers: usize,
+    pub(crate) workers: usize,
     /// For TCP/vsock, how long the destination may take to accept (default `10s`).
-    connect_limit: Option<Span>,
+    pub(crate) connect_limit: Option<Span>,
     /// How long a connection may be quiet before ending (default `2m` for UDP).
-    idle: Option<Span>,
+    pub(crate) idle: Option<Span>,
     /// Hard lifetime ceiling for a joined connection even while bytes flow.
-    max_duration: Option<Span>,
+    pub(crate) max_duration: Option<Span>,
     /// Maximum cumulative bytes carried across both directions per connection.
-    max_bytes: Option<u64>,
+    pub(crate) max_bytes: Option<u64>,
     /// Enable TCP keepalive probing after this idle period (TCP only).
-    keepalive: Option<Span>,
+    pub(crate) keepalive: Option<Span>,
     /// Local IP address to bind outbound TCP or UDP connections to.
-    source: Option<IpAddr>,
+    pub(crate) source: Option<IpAddr>,
 }
 
 /// A human-readable duration, such as `"300ms"`, `"10s"`, or `"2m"`.
 #[derive(Clone, Copy)]
-struct Span(Duration);
+pub(crate) struct Span(pub(crate) Duration);
 
 impl FromStr for Span {
     type Err = humantime::DurationError;
@@ -114,18 +125,37 @@ impl Place {
 }
 
 /// What is carried.
-#[derive(Clic, Clone, Copy)]
-enum Protocol {
+#[derive(Clic, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
     Tcp,
     Udp,
 }
 
 /// Per-connection limits shared by stream and UDP forwards.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Limits {
     max_duration: Option<Duration>,
     max_bytes: Option<u64>,
     keepalive: Option<Keepalive>,
+}
+
+/// Hot-swappable routing configuration for a running forward.
+#[derive(Clone, PartialEq, Eq)]
+struct Route {
+    to: Target,
+    source: Option<IpAddr>,
+    connect_limit: Duration,
+    limits: Limits,
+}
+
+/// Listener-defining fields; changing any of these requires rebinding the forward.
+#[derive(Clone, PartialEq, Eq)]
+struct ListenerSpec {
+    listen: Listen,
+    protocol: Protocol,
+    max_connections: usize,
+    workers: usize,
+    idle: Option<Duration>,
 }
 
 /// Formatting and verbosity settings for stdout event lines.
@@ -194,6 +224,17 @@ impl Output {
             say(&format!("{place} {number} unreachable: {error}"));
         }
     }
+
+    fn reloaded(self) {
+        if self.quiet {
+            return;
+        }
+        if self.json {
+            say(r#"{"event":"reloaded"}"#);
+        } else {
+            say("reloaded");
+        }
+    }
 }
 
 /// The limit on connecting of a forward that names none.
@@ -204,9 +245,11 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let vars: Vec<(OsString, OsString)> = env::vars_os().collect();
     let parsed = match Serve::parse_with(
-        env::args_os().skip(1),
-        env::vars_os(),
+        &args,
+        vars.iter().map(|(k, v)| (k, v)),
         ParseOptions::default(),
     ) {
         Ok(Outcome::Run(parsed)) => parsed,
@@ -223,43 +266,365 @@ fn main() -> ExitCode {
     for warning in &parsed.warnings {
         eprintln!("wire: {warning}");
     }
+    let has_config_files = !parsed.files.is_empty();
     let output = Output {
         quiet: parsed.value.verbosity.level == LogLevel::Quiet,
         json: matches!(parsed.value.format, Format::Json),
     };
     let drain = parsed.value.drain.map(|s| s.0);
-    // Block SIGINT and SIGTERM before any serving thread is spawned so every
-    // thread inherits the mask and this thread catches them via `signalfd`.
-    let signals = match watch_stop_signals() {
+    let control_path = parsed
+        .value
+        .control
+        .as_ref()
+        .map(|p| p.0.components().collect::<PathBuf>());
+
+    // Block SIGINT, SIGTERM, and SIGHUP before any serving thread is spawned
+    // so every thread inherits the mask and this thread receives them via
+    // `signalfd`.
+    let signals = match watch_signals() {
         Ok(fd) => fd,
         Err(error) => {
             eprintln!("wire: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let running = match start(parsed.value, output) {
-        Ok(running) => running,
+
+    let (mut manager, control_server) = match startup(parsed.value, control_path.as_deref(), output)
+    {
+        Ok(started) => started,
         Err(error) => {
             eprintln!("wire: {error}");
             return ExitCode::FAILURE;
         }
     };
-    wait_for_signal(&signals);
-    running.stop(drain);
+
+    run_event_loop(
+        &signals,
+        control_server.as_ref(),
+        &mut manager,
+        has_config_files,
+        &args,
+        &vars,
+        drain,
+    );
+
+    // Stop forwards and drop the control server cleanly.
+    drop(control_server);
+    manager.stop_all(drain);
     ExitCode::SUCCESS
 }
 
-/// Active servings and the Unix socket files created for them.
-///
-/// Field order matters: `servings` drop before `_sockets`.
-struct Running {
-    servings: Vec<Serving>,
-    _sockets: Vec<SocketFile>,
+fn startup(
+    serve: Serve,
+    control_path: Option<&Path>,
+    output: Output,
+) -> Result<(Manager, Option<ControlServer>), Box<dyn Error>> {
+    if serve.forwards.is_empty() && control_path.is_none() {
+        return Err("`forwards` must not be empty without `--control`".into());
+    }
+    let checked = check_all(serve.forwards)?;
+    let taken = checked
+        .into_iter()
+        .map(|(name, spec)| Taken::new(spec).map(|t| (name, t)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let control = match control_path {
+        Some(path) => {
+            let bound = ControlServer::bind(path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Some(bound)
+        }
+        None => None,
+    };
+    let mut manager = Manager::new(output, control.is_some());
+    for (name, item) in taken {
+        let active = item.serve(output, false)?;
+        manager.forwards.insert(name, active);
+    }
+    Ok((manager, control))
 }
 
-impl Running {
+fn run_event_loop(
+    signals: &OwnedFd,
+    control: Option<&ControlServer>,
+    manager: &mut Manager,
+    has_config_files: bool,
+    args: &[OsString],
+    vars: &[(OsString, OsString)],
+    drain: Option<Duration>,
+) {
+    loop {
+        let mut watch = Vec::with_capacity(2);
+        watch.push(PollFd::new(signals, PollFlags::IN));
+        if let Some(ctl) = control {
+            watch.push(PollFd::new(ctl, PollFlags::IN));
+        }
+        match poll(&mut watch, None) {
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(_) => return,
+        }
+        if !watch[0].revents().is_empty() {
+            match read_signal(signals) {
+                Some(sig) if sig == libc::SIGHUP as u32 => {
+                    if !has_config_files {
+                        eprintln!("wire: SIGHUP ignored: no config file was given");
+                    } else if let Err(error) = manager.reload(args, vars, drain) {
+                        eprintln!("wire: reload failed: {error}");
+                    }
+                }
+                Some(_) => return,
+                None => {}
+            }
+        }
+        if let Some(ctl) = control
+            && watch.get(1).is_some_and(|p| !p.revents().is_empty())
+        {
+            ctl.accept_and_serve(manager);
+        }
+    }
+}
+
+/// Manages all currently running forwards on the main thread.
+pub(crate) struct Manager {
+    forwards: BTreeMap<String, ActiveForward>,
+    output: Output,
+    has_control: bool,
+}
+
+impl Manager {
+    fn new(output: Output, has_control: bool) -> Manager {
+        Manager {
+            forwards: BTreeMap::new(),
+            output,
+            has_control,
+        }
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.forwards.contains_key(name)
+    }
+
+    /// Binds and starts a forward added dynamically over the control socket.
+    pub(crate) fn add_control(&mut self, name: String, checked: Checked) -> Result<String, String> {
+        let taken = Taken::new(checked)?;
+        let active = taken
+            .serve(self.output, true)
+            .map_err(|err| err.to_string())?;
+        let place = active.place.to_string();
+        self.forwards.insert(name, active);
+        Ok(place)
+    }
+
+    /// Stops (or drains) one forward by name and removes it.
+    pub(crate) fn drop_forward(
+        &mut self,
+        name: &str,
+        drain: Option<Duration>,
+    ) -> Result<(), String> {
+        let Some(active) = self.forwards.remove(name) else {
+            return Err(format!("unknown forward `{name}`"));
+        };
+        active.stop(drain);
+        Ok(())
+    }
+
+    /// Returns `(name, listening_place, destination)` for all active forwards.
+    pub(crate) fn list(&self) -> Vec<(String, String, String)> {
+        self.forwards
+            .iter()
+            .map(|(name, active)| {
+                let to = active
+                    .route
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .to
+                    .to_string();
+                (name.clone(), active.place.to_string(), to)
+            })
+            .collect()
+    }
+
+    /// Returns aggregated [`Stats`] for every active forward (or one named
+    /// forward when `filter` is `Some`).
+    pub(crate) fn stats(&self, filter: Option<&str>) -> Result<Vec<(String, Stats)>, String> {
+        if let Some(name) = filter {
+            let Some(active) = self.forwards.get(name) else {
+                return Err(format!("unknown forward `{name}`"));
+            };
+            return Ok(vec![(name.to_owned(), active.stats())]);
+        }
+        Ok(self
+            .forwards
+            .iter()
+            .map(|(name, active)| (name.clone(), active.stats()))
+            .collect())
+    }
+
+    /// Reloads configuration files on `SIGHUP`, preserving control-added
+    /// forwards and leaving running forwards untouched if the new config or
+    /// any new bind fails.
+    fn reload(
+        &mut self,
+        args: &[OsString],
+        vars: &[(OsString, OsString)],
+        drain: Option<Duration>,
+    ) -> Result<(), Box<dyn Error>> {
+        let parsed = match Serve::parse_with(
+            args,
+            vars.iter().map(|(k, v)| (k, v)),
+            ParseOptions::default(),
+        )? {
+            Outcome::Run(parsed) => parsed,
+            Outcome::Exit { .. } => return Ok(()),
+        };
+        if parsed.value.forwards.is_empty() && !self.has_control {
+            return Err("`forwards` must not be empty without `--control`".into());
+        }
+        let next = check_all(parsed.value.forwards)?;
+
+        // Classify config changes before mutating any running forward.
+        let mut to_add: Vec<(String, Checked)> = Vec::new();
+        let mut to_rebind: Vec<(String, Checked)> = Vec::new();
+        let mut to_hotswap: Vec<(String, Route)> = Vec::new();
+        let mut to_remove: Vec<String> = Vec::new();
+
+        for (name, active) in &self.forwards {
+            if !active.from_control && !next.contains_key(name) {
+                to_remove.push(name.clone());
+            }
+        }
+        for (name, spec) in next {
+            match self.forwards.get(&name) {
+                None => to_add.push((name, spec)),
+                Some(active) if active.from_control => {
+                    // Do not clobber forwards managed via the control socket.
+                    eprintln!(
+                        "wire: reload skipped `{name}` (managed by control socket; drop it first to hand back to config)"
+                    );
+                }
+                Some(active) if active.listener_spec == spec.listener_spec => {
+                    let current = active
+                        .route
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    if current != spec.route {
+                        to_hotswap.push((name, spec.route));
+                    }
+                }
+                Some(_) => to_rebind.push((name, spec)),
+            }
+        }
+
+        // Bind brand-new forwards upfront; if any fail, abort cleanly with
+        // zero effect on existing forwards.
+        let bound_new = to_add
+            .into_iter()
+            .map(|(name, spec)| Taken::new(spec).map(|taken| (name, taken)))
+            .collect::<Result<Vec<_>, String>>()?;
+
+        // Apply hot-swaps (zero listener downtime).
+        for (name, route) in to_hotswap {
+            if let Some(active) = self.forwards.get(&name) {
+                *active.route.write().unwrap_or_else(PoisonError::into_inner) = route;
+            }
+        }
+
+        // Stop removed config forwards.
+        for name in to_remove {
+            if let Some(active) = self.forwards.remove(&name) {
+                active.stop(drain);
+            }
+        }
+
+        // Rebind forwards whose listener configuration changed.
+        for (name, spec) in to_rebind {
+            if let Some(old) = self.forwards.remove(&name) {
+                old.stop(drain);
+            }
+            match Taken::new(spec)
+                .and_then(|t| t.serve(self.output, false).map_err(|err| err.to_string()))
+            {
+                Ok(active) => {
+                    self.forwards.insert(name, active);
+                }
+                Err(error) => {
+                    eprintln!("wire: reload failed to rebind `{name}`: {error}");
+                }
+            }
+        }
+
+        // Start newly bound forwards.
+        for (name, taken) in bound_new {
+            let active = taken.serve(self.output, false)?;
+            self.forwards.insert(name, active);
+        }
+
+        self.output.reloaded();
+        Ok(())
+    }
+
+    fn stop_all(mut self, drain: Option<Duration>) {
+        let active: Vec<ActiveForward> = std::mem::take(&mut self.forwards).into_values().collect();
+        if let Some(limit) = drain {
+            let deadline = Instant::now().checked_add(limit);
+            let mut sockets = Vec::new();
+            let mut servings = Vec::new();
+            for item in active {
+                servings.extend(item.servings);
+                if let Some(file) = item._socket {
+                    sockets.push(file);
+                }
+            }
+            thread::scope(|scope| {
+                for serving in servings {
+                    scope.spawn(move || {
+                        let left = deadline
+                            .map(|d| d.saturating_duration_since(Instant::now()))
+                            .unwrap_or(limit);
+                        serving.drain(Some(left));
+                    });
+                }
+            });
+            drop(sockets);
+        } else {
+            for item in active {
+                item.stop(None);
+            }
+        }
+    }
+}
+
+/// One live forward managed by [`Manager`].
+///
+/// Field order matters: `servings` drop before `_socket`.
+struct ActiveForward {
+    place: Arc<str>,
+    listener_spec: ListenerSpec,
+    route: Arc<RwLock<Route>>,
+    from_control: bool,
+    servings: Vec<Serving>,
+    _socket: Option<SocketFile>,
+}
+
+impl ActiveForward {
+    fn stats(&self) -> Stats {
+        let mut total = Stats::default();
+        for serving in &self.servings {
+            let s = serving.stats();
+            total.active += s.active;
+            total.accepted += s.accepted;
+            total.joined += s.joined;
+            total.sent += s.sent;
+            total.received += s.received;
+        }
+        total
+    }
+
     fn stop(self, drain: Option<Duration>) {
-        let Running { servings, _sockets } = self;
+        let ActiveForward {
+            servings, _socket, ..
+        } = self;
         if let Some(limit) = drain {
             let deadline = Instant::now().checked_add(limit);
             thread::scope(|scope| {
@@ -275,13 +640,13 @@ impl Running {
         } else {
             drop(servings);
         }
-        drop(_sockets);
+        drop(_socket);
     }
 }
 
 /// A Unix socket file created by this command, removed on drop only if the
 /// path still points to the same inode.
-struct SocketFile {
+pub(crate) struct SocketFile {
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -298,152 +663,149 @@ impl Drop for SocketFile {
 }
 
 /// A validated forward ready to bind and serve.
-struct Checked {
-    listen: Listen,
-    to: Target,
-    protocol: Protocol,
-    max_connections: usize,
-    workers: usize,
-    connect_limit: Option<Duration>,
-    idle: Option<Duration>,
-    limits: Limits,
-    source: Option<IpAddr>,
+pub(crate) struct Checked {
+    listener_spec: ListenerSpec,
+    route: Route,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 enum Listen {
     Path(PathBuf),
     Vsock(vsock::Addr),
     Address(SocketAddr),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Target {
     Path(PathBuf),
     Vsock(vsock::Addr),
     Address(String),
 }
 
-/// Starts to serve every configured forward, all of it or none, and prints
-/// where each listens.
-fn start(serve: Serve, output: Output) -> Result<Running, Box<dyn Error>> {
-    // Every forward is checked before any place is taken.
-    let mut checked = Vec::with_capacity(serve.forwards.len());
-    for (name, forward) in serve.forwards {
-        let wrong = |what: String| format!("`forwards.{name}`: {what}");
-        let listen_place = Place::from_written(&forward.listen);
-        let to_place = Place::from_written(&forward.to);
-        let datagrams = matches!(forward.protocol, Protocol::Udp);
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Target::Path(path) => write!(f, "{}", path.display()),
+            Target::Vsock(addr) => write!(f, "{addr}"),
+            Target::Address(text) => f.write_str(text),
+        }
+    }
+}
 
-        if datagrams && forward.connect_limit.is_some() {
-            return Err(wrong("`connect_limit` is for TCP".into()).into());
-        }
-        if datagrams && forward.keepalive.is_some() {
-            return Err(wrong("`keepalive` is for TCP".into()).into());
-        }
-        if datagrams
-            && matches!(
-                (&listen_place, &to_place),
-                (Place::Path(_), _) | (_, Place::Path(_))
-            )
-        {
-            let stream = "a Unix socket carries a stream here, which UDP is not";
-            return Err(wrong(stream.into()).into());
-        }
-        if datagrams
-            && matches!(
-                (&listen_place, &to_place),
-                (Place::Vsock(_), _) | (_, Place::Vsock(_))
-            )
-        {
-            let stream = "a vsock socket carries a stream here, which UDP is not";
-            return Err(wrong(stream.into()).into());
-        }
-        if forward.workers > 1 && !matches!(listen_place, Place::Address(_)) {
-            return Err(
-                wrong("`workers` greater than 1 requires a TCP or UDP address".into()).into(),
-            );
-        }
-        if forward.source.is_some() && !matches!(to_place, Place::Address(_)) {
-            return Err(wrong("`source` requires a TCP or UDP destination address".into()).into());
-        }
+fn check_all(forwards: BTreeMap<String, Forward>) -> Result<BTreeMap<String, Checked>, String> {
+    let mut checked = BTreeMap::new();
+    for (name, forward) in forwards {
+        let spec = validate_forward(&name, forward)?;
+        checked.insert(name, spec);
+    }
+    Ok(checked)
+}
 
-        let listen = match listen_place {
-            Place::Path(path) => Listen::Path(path),
-            Place::Vsock(written) => {
-                let mut addr: vsock::Addr = written
-                    .parse()
-                    .map_err(|error| wrong(format!("`listen` is `{written}`: {error}")))?;
-                if addr.port == 0 {
-                    addr.port = vsock::PORT_ANY;
-                }
-                Listen::Vsock(addr)
-            }
-            Place::Address(written) => {
-                let addr: SocketAddr = written
-                    .parse()
-                    .map_err(|error| wrong(format!("`listen` is `{written}`: {error}")))?;
-                Listen::Address(addr)
-            }
-        };
+/// Validates a single named forward (shared by startup, `SIGHUP`, and
+/// `--control`).
+pub(crate) fn validate_forward(name: &str, forward: Forward) -> Result<Checked, String> {
+    let wrong = |what: String| format!("`forwards.{name}`: {what}");
+    let listen_place = Place::from_written(&forward.listen);
+    let to_place = Place::from_written(&forward.to);
+    let datagrams = matches!(forward.protocol, Protocol::Udp);
 
-        let to = match to_place {
-            Place::Path(path) => Target::Path(path),
-            Place::Vsock(written) => {
-                let addr: vsock::Addr = written
-                    .parse()
-                    .map_err(|error| wrong(format!("`to` is `{written}`: {error}")))?;
-                if addr.cid == vsock::CID_ANY || addr.port == 0 || addr.port == vsock::PORT_ANY {
-                    return Err(wrong(format!(
-                        "`to` is `{written}`, which must name a concrete vsock CID and port"
-                    ))
-                    .into());
-                }
-                Target::Vsock(addr)
-            }
-            Place::Address(to) => {
-                if !names_a_port(&to) {
-                    let takes = "is not the path of a Unix socket, a vsock address, nor a host, a colon and a port";
-                    return Err(wrong(format!("`to` is `{to}`, which {takes}")).into());
-                }
-                Target::Address(to)
-            }
-        };
+    if datagrams && forward.connect_limit.is_some() {
+        return Err(wrong("`connect_limit` is for TCP".into()));
+    }
+    if datagrams && forward.keepalive.is_some() {
+        return Err(wrong("`keepalive` is for TCP".into()));
+    }
+    if datagrams
+        && matches!(
+            (&listen_place, &to_place),
+            (Place::Path(_), _) | (_, Place::Path(_))
+        )
+    {
+        return Err(wrong(
+            "a Unix socket carries a stream here, which UDP is not".into(),
+        ));
+    }
+    if datagrams
+        && matches!(
+            (&listen_place, &to_place),
+            (Place::Vsock(_), _) | (_, Place::Vsock(_))
+        )
+    {
+        return Err(wrong(
+            "a vsock socket carries a stream here, which UDP is not".into(),
+        ));
+    }
+    if forward.workers > 1 && !matches!(listen_place, Place::Address(_)) {
+        return Err(wrong(
+            "`workers` greater than 1 requires a TCP or UDP address".into(),
+        ));
+    }
+    if forward.source.is_some() && !matches!(to_place, Place::Address(_)) {
+        return Err(wrong(
+            "`source` requires a TCP or UDP destination address".into(),
+        ));
+    }
 
-        checked.push(Checked {
+    let listen = match listen_place {
+        Place::Path(path) => Listen::Path(path),
+        Place::Vsock(written) => {
+            let mut addr: vsock::Addr = written
+                .parse()
+                .map_err(|error| wrong(format!("`listen` is `{written}`: {error}")))?;
+            if addr.port == 0 {
+                addr.port = vsock::PORT_ANY;
+            }
+            Listen::Vsock(addr)
+        }
+        Place::Address(written) => {
+            let addr: SocketAddr = written
+                .parse()
+                .map_err(|error| wrong(format!("`listen` is `{written}`: {error}")))?;
+            Listen::Address(addr)
+        }
+    };
+
+    let to = match to_place {
+        Place::Path(path) => Target::Path(path),
+        Place::Vsock(written) => {
+            let addr: vsock::Addr = written
+                .parse()
+                .map_err(|error| wrong(format!("`to` is `{written}`: {error}")))?;
+            if addr.cid == vsock::CID_ANY || addr.port == 0 || addr.port == vsock::PORT_ANY {
+                return Err(wrong(format!(
+                    "`to` is `{written}`, which must name a concrete vsock CID and port"
+                )));
+            }
+            Target::Vsock(addr)
+        }
+        Place::Address(to) => {
+            if !names_a_port(&to) {
+                let takes = "is not the path of a Unix socket, a vsock address, nor a host, a colon and a port";
+                return Err(wrong(format!("`to` is `{to}`, which {takes}")));
+            }
+            Target::Address(to)
+        }
+    };
+
+    Ok(Checked {
+        listener_spec: ListenerSpec {
             listen,
-            to,
             protocol: forward.protocol,
             max_connections: forward.max_connections,
             workers: forward.workers,
-            connect_limit: forward.connect_limit.map(|s| s.0),
             idle: forward.idle.map(|s| s.0),
+        },
+        route: Route {
+            to,
+            source: forward.source,
+            connect_limit: forward.connect_limit.map_or(CONNECT_LIMIT, |s| s.0),
             limits: Limits {
                 max_duration: forward.max_duration.map(|s| s.0),
                 max_bytes: forward.max_bytes,
                 keepalive: forward.keepalive.map(|s| Keepalive::from_idle(s.0)),
             },
-            source: forward.source,
-        });
-    }
-
-    // Every address is taken before any is served, so that the command
-    // serves all that it is given or none of it.
-    let taken = checked
-        .into_iter()
-        .map(Taken::new)
-        .collect::<Result<Vec<Taken>, String>>()?;
-    let mut running = Running {
-        servings: Vec::with_capacity(taken.len()),
-        _sockets: Vec::new(),
-    };
-    for item in taken {
-        let (servings, socket) = item.serve(output)?;
-        running.servings.extend(servings);
-        if let Some(socket) = socket {
-            running._sockets.push(socket);
-        }
-    }
-    Ok(running)
+        },
+    })
 }
 
 /// Whether a text is a host (IPv4, bracketed IPv6, or name), a colon, and a
@@ -475,7 +837,7 @@ enum Taken {
 impl Taken {
     /// Takes the place that a forward listens at.
     fn new(checked: Checked) -> Result<Taken, String> {
-        Ok(match checked.listen {
+        Ok(match checked.listener_spec.listen {
             Listen::Path(ref path) => {
                 let taken = |error: io::Error| format!("{}: {error}", path.display());
                 let (listener, file) = listen_at(path).map_err(taken)?;
@@ -487,13 +849,15 @@ impl Taken {
             }
             Listen::Address(addr) => {
                 let taken = |error: io::Error| format!("{addr}: {error}");
-                match checked.protocol {
+                match checked.listener_spec.protocol {
                     Protocol::Tcp => {
-                        let listeners = bind_tcp_workers(addr, checked.workers).map_err(taken)?;
+                        let listeners =
+                            bind_tcp_workers(addr, checked.listener_spec.workers).map_err(taken)?;
                         Taken::Tcp(listeners, checked)
                     }
                     Protocol::Udp => {
-                        let sockets = bind_udp_workers(addr, checked.workers).map_err(taken)?;
+                        let sockets =
+                            bind_udp_workers(addr, checked.listener_spec.workers).map_err(taken)?;
                         Taken::Udp(sockets, checked)
                     }
                 }
@@ -502,96 +866,114 @@ impl Taken {
     }
 
     /// Says where the forward listens, and starts serving all of its workers.
-    fn serve(self, output: Output) -> io::Result<(Vec<Serving>, Option<SocketFile>)> {
+    fn serve(self, output: Output, from_control: bool) -> io::Result<ActiveForward> {
         match self {
-            Taken::Tcp(listeners, forward) => {
-                let limit = forward.connect_limit.unwrap_or(CONNECT_LIMIT);
+            Taken::Tcp(listeners, checked) => {
                 let from: Arc<str> = listeners[0].local_addr()?.to_string().into();
                 output.listening(&from);
+                let route = Arc::new(RwLock::new(checked.route));
                 let total_workers = listeners.len();
                 let seq = Arc::new(AtomicU64::new(0));
                 let mut servings = Vec::with_capacity(total_workers);
                 for (index, listener) in listeners.into_iter().enumerate() {
-                    let cap = worker_share(forward.max_connections, total_workers, index);
+                    let cap =
+                        worker_share(checked.listener_spec.max_connections, total_workers, index);
                     let from = Arc::clone(&from);
-                    let to = forward.to.clone();
+                    let route = Arc::clone(&route);
                     let seq = Arc::clone(&seq);
-                    let limits = forward.limits;
-                    let source = forward.source;
                     let each = move |connection: tcp::Connection| {
                         let number = next_number(&seq, total_workers, connection.number());
-                        carry(
-                            connection, number, &from, &to, source, limit, limits, output,
-                        );
+                        let snapshot = route.read().unwrap_or_else(PoisonError::into_inner).clone();
+                        carry(connection, number, &from, &snapshot, output);
                     };
-                    servings.push(tcp::serve(listener, cap, forward.idle, each)?);
+                    servings.push(tcp::serve(listener, cap, checked.listener_spec.idle, each)?);
                 }
-                Ok((servings, None))
+                Ok(ActiveForward {
+                    place: from,
+                    listener_spec: checked.listener_spec,
+                    route,
+                    from_control,
+                    servings,
+                    _socket: None,
+                })
             }
-            Taken::Unix(listener, file, forward) => {
-                let limit = forward.connect_limit.unwrap_or(CONNECT_LIMIT);
+            Taken::Unix(listener, file, checked) => {
                 let from: Arc<str> = file.path.display().to_string().into();
                 output.listening(&from);
-                let to = forward.to;
-                let limits = forward.limits;
-                let source = forward.source;
+                let route = Arc::new(RwLock::new(checked.route));
+                let from_cb = Arc::clone(&from);
+                let route_cb = Arc::clone(&route);
                 let each = move |connection: unix::Connection| {
                     let number = connection.number();
-                    carry(
-                        connection, number, &from, &to, source, limit, limits, output,
-                    );
+                    let snapshot = route_cb
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    carry(connection, number, &from_cb, &snapshot, output);
                 };
-                Ok((
-                    vec![unix::serve(
-                        listener,
-                        forward.max_connections,
-                        forward.idle,
-                        each,
-                    )?],
-                    Some(file),
-                ))
+                let serving = unix::serve(
+                    listener,
+                    checked.listener_spec.max_connections,
+                    checked.listener_spec.idle,
+                    each,
+                )?;
+                Ok(ActiveForward {
+                    place: from,
+                    listener_spec: checked.listener_spec,
+                    route,
+                    from_control,
+                    servings: vec![serving],
+                    _socket: Some(file),
+                })
             }
-            Taken::Vsock(listener, forward) => {
-                let limit = forward.connect_limit.unwrap_or(CONNECT_LIMIT);
+            Taken::Vsock(listener, checked) => {
                 let from: Arc<str> = listener.local_addr()?.to_string().into();
                 output.listening(&from);
-                let to = forward.to;
-                let limits = forward.limits;
-                let source = forward.source;
+                let route = Arc::new(RwLock::new(checked.route));
+                let from_cb = Arc::clone(&from);
+                let route_cb = Arc::clone(&route);
                 let each = move |connection: vsock::Connection| {
                     let number = connection.number();
-                    carry(
-                        connection, number, &from, &to, source, limit, limits, output,
-                    );
+                    let snapshot = route_cb
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    carry(connection, number, &from_cb, &snapshot, output);
                 };
-                Ok((
-                    vec![vsock::serve(
-                        listener,
-                        forward.max_connections,
-                        forward.idle,
-                        each,
-                    )?],
-                    None,
-                ))
+                let serving = vsock::serve(
+                    listener,
+                    checked.listener_spec.max_connections,
+                    checked.listener_spec.idle,
+                    each,
+                )?;
+                Ok(ActiveForward {
+                    place: from,
+                    listener_spec: checked.listener_spec,
+                    route,
+                    from_control,
+                    servings: vec![serving],
+                    _socket: None,
+                })
             }
-            Taken::Udp(sockets, forward) => {
+            Taken::Udp(sockets, checked) => {
                 let from: Arc<str> = format!("{}/udp", sockets[0].local_addr()?).into();
                 output.listening(&from);
-                let idle = forward.idle.unwrap_or(IDLE);
+                let idle = checked.listener_spec.idle.unwrap_or(IDLE);
+                let route = Arc::new(RwLock::new(checked.route));
                 let total_workers = sockets.len();
                 let seq = Arc::new(AtomicU64::new(0));
                 let mut servings = Vec::with_capacity(total_workers);
                 for (index, socket) in sockets.into_iter().enumerate() {
-                    let cap = worker_share(forward.max_connections, total_workers, index);
+                    let cap =
+                        worker_share(checked.listener_spec.max_connections, total_workers, index);
                     let from = Arc::clone(&from);
-                    let to = forward.to.clone();
+                    let route = Arc::clone(&route);
                     let seq = Arc::clone(&seq);
-                    let limits = forward.limits;
-                    let source = forward.source;
                     let each = move |mut connection: udp::Connection| {
                         let number = next_number(&seq, total_workers, connection.number());
-                        let reached = match &to {
-                            Target::Address(to) => toward(to, source),
+                        let snapshot = route.read().unwrap_or_else(PoisonError::into_inner).clone();
+                        let reached = match &snapshot.to {
+                            Target::Address(to) => toward(to, snapshot.source),
                             Target::Path(_) | Target::Vsock(_) => {
                                 Err(io::ErrorKind::Unsupported.into())
                             }
@@ -599,10 +981,10 @@ impl Taken {
                         match reached {
                             Ok(reached) => {
                                 output.joined(&from, number);
-                                if let Some(d) = limits.max_duration {
+                                if let Some(d) = snapshot.limits.max_duration {
                                     connection = connection.max_duration(d);
                                 }
-                                if let Some(b) = limits.max_bytes {
+                                if let Some(b) = snapshot.limits.max_bytes {
                                     connection = connection.max_bytes(b);
                                 }
                                 let place = Arc::clone(&from);
@@ -617,7 +999,14 @@ impl Taken {
                     };
                     servings.push(udp::serve(socket, cap, idle, each)?);
                 }
-                Ok((servings, None))
+                Ok(ActiveForward {
+                    place: from,
+                    listener_spec: checked.listener_spec,
+                    route,
+                    from_control,
+                    servings,
+                    _socket: None,
+                })
             }
         }
     }
@@ -668,7 +1057,7 @@ fn next_number(seq: &AtomicU64, workers: usize, local: u64) -> u64 {
 /// Listens at the path of a Unix socket. A socket that is there and that
 /// nothing listens at any more is one that an earlier command left: it is
 /// removed first. Anything else that is there is not touched.
-fn listen_at(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
+pub(crate) fn listen_at(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
     let left = fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket());
     let refused = |error: io::Error| error.kind() == io::ErrorKind::ConnectionRefused;
     if left && UnixStream::connect(path).is_err_and(refused) {
@@ -686,28 +1075,24 @@ fn listen_at(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
 
 /// Opens the other side of a connection of a stream, hands both off to be
 /// carried, and logs its lifecycle.
-#[allow(clippy::too_many_arguments)]
 fn carry<C: Stream>(
     connection: Connection<C>,
     number: u64,
     from: &Arc<str>,
-    to: &Target,
-    source: Option<IpAddr>,
-    limit: Duration,
-    limits: Limits,
+    route: &Route,
     output: Output,
 ) {
-    match to {
-        Target::Address(to) => match reach(to, source, limit) {
-            Ok(reached) => join_stream(connection, number, from, reached, limits, output),
+    match &route.to {
+        Target::Address(to) => match reach(to, route.source, route.connect_limit) {
+            Ok(reached) => join_stream(connection, number, from, reached, route.limits, output),
             Err(error) => output.unreachable(from, number, &error),
         },
         Target::Path(to) => match UnixStream::connect(to) {
-            Ok(reached) => join_stream(connection, number, from, reached, limits, output),
+            Ok(reached) => join_stream(connection, number, from, reached, route.limits, output),
             Err(error) => output.unreachable(from, number, &error),
         },
-        Target::Vsock(addr) => match VsockStream::connect_timeout(*addr, limit) {
-            Ok(reached) => join_stream(connection, number, from, reached, limits, output),
+        Target::Vsock(addr) => match VsockStream::connect_timeout(*addr, route.connect_limit) {
+            Ok(reached) => join_stream(connection, number, from, reached, route.limits, output),
             Err(error) => output.unreachable(from, number, &error),
         },
     }
@@ -785,9 +1170,9 @@ fn toward(to: &str, source: Option<IpAddr>) -> io::Result<UdpSocket> {
     }
 }
 
-/// Blocks `SIGINT` and `SIGTERM` for this process and returns a `signalfd`
-/// that receives them.
-fn watch_stop_signals() -> io::Result<OwnedFd> {
+/// Blocks `SIGINT`, `SIGTERM`, and `SIGHUP` for this process and returns a
+/// non-blocking `signalfd` that receives them.
+fn watch_signals() -> io::Result<OwnedFd> {
     // SAFETY: `sigset_t` is initialized by `sigemptyset` and populated with
     // standard signals before passing to `pthread_sigmask` and `signalfd`.
     unsafe {
@@ -795,6 +1180,7 @@ fn watch_stop_signals() -> io::Result<OwnedFd> {
         if libc::sigemptyset(&raw mut mask) != 0
             || libc::sigaddset(&raw mut mask, libc::SIGINT) != 0
             || libc::sigaddset(&raw mut mask, libc::SIGTERM) != 0
+            || libc::sigaddset(&raw mut mask, libc::SIGHUP) != 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -802,7 +1188,7 @@ fn watch_stop_signals() -> io::Result<OwnedFd> {
         if err != 0 {
             return Err(io::Error::from_raw_os_error(err));
         }
-        let fd = libc::signalfd(-1, &raw const mask, libc::SFD_CLOEXEC);
+        let fd = libc::signalfd(-1, &raw const mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -810,14 +1196,21 @@ fn watch_stop_signals() -> io::Result<OwnedFd> {
     }
 }
 
-/// Blocks until a signal arrives on `signals`.
-fn wait_for_signal(signals: &OwnedFd) {
-    let mut info = [0u8; size_of::<libc::signalfd_siginfo>()];
+/// Reads one pending signal number from `signals`, or `None` if non-blocking
+/// read had nothing ready.
+fn read_signal(signals: &OwnedFd) -> Option<u32> {
+    let mut raw = [0u8; size_of::<libc::signalfd_siginfo>()];
     loop {
-        match rustix::io::read(signals, &mut info) {
-            Ok(_) => return,
+        match rustix::io::read(signals, &mut raw) {
+            Ok(n) if n == raw.len() => {
+                // SAFETY: `raw` holds a complete `signalfd_siginfo` written by the kernel.
+                let info: libc::signalfd_siginfo =
+                    unsafe { ptr::read_unaligned(raw.as_ptr().cast()) };
+                return Some(info.ssi_signo);
+            }
+            Ok(_) => return None,
             Err(Errno::INTR) => {}
-            Err(_) => return,
+            Err(_) => return None,
         }
     }
 }

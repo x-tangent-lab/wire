@@ -45,10 +45,19 @@ impl Trial {
 
     /// Sends `SIGTERM` to the running command without waiting for it.
     pub fn terminate(&self) {
+        self.signal(libc::SIGTERM);
+    }
+
+    /// Sends `SIGHUP` to the running command without waiting for it.
+    pub fn reload(&self) {
+        self.signal(libc::SIGHUP);
+    }
+
+    fn signal(&self, sig: libc::c_int) {
         if let Ok(pid) = libc::pid_t::try_from(self.command.id()) {
             // SAFETY: `pid` is the positive process ID of our own child.
             unsafe {
-                libc::kill(pid, libc::SIGTERM);
+                libc::kill(pid, sig);
             }
         }
     }
