@@ -459,3 +459,104 @@ fn per_connection_limits_stats_drain_and_reuseport() {
     assert!(stats.joined >= 4);
     assert!(stats.sent >= 16);
 }
+
+/// Reply batching (`recvmmsg` + `sendmmsg`) delivers bursts larger than one
+/// batch in order with `IP_PKTINFO` preserved, handles 0-byte replies, and
+/// stops cleanly mid-batch when a session reaches `max_bytes`.
+#[test]
+fn batched_replies_preserve_order_local_address_and_byte_caps() {
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = backend.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        while let Ok((n, from)) = backend.recv_from(&mut buf) {
+            match &buf[..n] {
+                b"burst" => {
+                    // 35 replies (more than 2 x BATCH=16) including a 0-byte datagram.
+                    for i in 0u8..35 {
+                        if i == 17 {
+                            let _ = backend.send_to(b"", from);
+                        } else {
+                            let msg = format!("rep-{i:02}");
+                            let _ = backend.send_to(msg.as_bytes(), from);
+                        }
+                    }
+                }
+                b"limit" => {
+                    // 10 replies of 10 bytes each = 100 bytes; caller caps at 35 total
+                    // (5 sent + 30 received = 3 replies).
+                    for i in 0u8..10 {
+                        let msg = format!("chunk-{i:02}!!");
+                        let _ = backend.send_to(msg.as_bytes(), from);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let serving = udp::serve(socket, 64, NEVER_QUIET, move |connection| {
+        let dest = toward(to);
+        let ended_tx = ended_tx.clone();
+        if connection.first() == b"limit" {
+            connection
+                .max_bytes(35)
+                .on_end(move |s, r| {
+                    let _ = ended_tx.send(("limit", s, r));
+                })
+                .join(dest);
+        } else {
+            connection
+                .on_end(move |s, r| {
+                    let _ = ended_tx.send(("burst", s, r));
+                })
+                .join(dest);
+        }
+    })
+    .unwrap();
+
+    // Target 127.0.0.2 so the connected client rejects replies lacking IP_PKTINFO.
+    let target = SocketAddr::from(([127, 0, 0, 2], port));
+
+    // 1. 35-reply burst crossing multiple sendmmsg flushes + 0-byte datagram.
+    let s1 = toward(target);
+    s1.send(b"burst").unwrap();
+    let mut got = Vec::with_capacity(35);
+    let mut buf = [0u8; 64];
+    for _ in 0..35 {
+        let n = s1.recv(&mut buf).unwrap();
+        got.push(buf[..n].to_vec());
+    }
+    let expected: Vec<Vec<u8>> = (0u8..35)
+        .map(|i| {
+            if i == 17 {
+                Vec::new()
+            } else {
+                format!("rep-{i:02}").into_bytes()
+            }
+        })
+        .collect();
+    assert_eq!(got, expected);
+
+    // 2. Mid-batch max_bytes truncation: 5 sent + 3 x 10 received = 35 bytes.
+    let s2 = toward(target);
+    s2.send(b"limit").unwrap();
+    for i in 0u8..3 {
+        let n = s2.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], format!("chunk-{i:02}!!").as_bytes());
+    }
+    assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok(("limit", 5, 30)));
+    s2.set_read_timeout(Some(Duration::from_millis(120)))
+        .unwrap();
+    assert!(s2.recv(&mut buf).is_err());
+
+    drop(serving);
+    let expected_burst_bytes: u64 = expected.iter().map(|v| v.len() as u64).sum();
+    assert_eq!(
+        ended_rx.recv_timeout(PATIENCE),
+        Ok(("burst", 5, expected_burst_bytes))
+    );
+}

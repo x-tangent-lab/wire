@@ -11,18 +11,16 @@
 //!   `<name> active=<n> accepted=<n> joined=<n> sent=<n> received=<n>` lines
 
 use std::env;
-use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
 use clic::Written;
 
-use crate::{Forward, Manager, Protocol, SocketFile, Span, listen_at, validate_forward};
+use crate::{FileMode, Forward, Manager, Protocol, SocketFile, Span, listen_at, validate_forward};
 
 /// Maximum length of a single control command line.
 const MAX_LINE: usize = 8192;
@@ -42,8 +40,7 @@ pub(crate) struct ControlServer {
 impl ControlServer {
     /// Binds an owner-only (`0o600`) non-blocking control Unix socket at `path`.
     pub(crate) fn bind(path: &Path) -> io::Result<ControlServer> {
-        let (listener, file) = listen_at(path)?;
-        fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        let (listener, file) = listen_at(path, Some(0o600))?;
         listener.set_nonblocking(true)?;
         Ok(ControlServer {
             listener,
@@ -255,6 +252,7 @@ fn parse_forward(pairs: &[String]) -> Result<Forward, String> {
     let mut max_bytes: Option<u64> = None;
     let mut keepalive: Option<Span> = None;
     let mut source: Option<IpAddr> = None;
+    let mut mode: Option<FileMode> = None;
 
     for token in pairs {
         let Some((key, value)) = token.split_once('=') else {
@@ -340,6 +338,13 @@ fn parse_forward(pairs: &[String]) -> Result<Forward, String> {
                         .map_err(|err| format!("invalid `source` `{value}`: {err}"))?,
                 );
             }
+            "mode" => {
+                mode = Some(
+                    value
+                        .parse()
+                        .map_err(|err| format!("invalid `mode` `{value}`: {err}"))?,
+                );
+            }
             other => return Err(format!("unknown key `{other}`")),
         }
     }
@@ -358,6 +363,7 @@ fn parse_forward(pairs: &[String]) -> Result<Forward, String> {
         max_bytes,
         keepalive,
         source,
+        mode,
     })
 }
 

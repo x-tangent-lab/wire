@@ -2,14 +2,14 @@
 
 Serve a socket, and join each connection that comes to it to another one, for TCP, Unix sockets, Linux `AF_VSOCK`, and UDP — or bridge any two already-open streams directly.
 
-This describes the crate on 6 December 2026.
+This describes the crate on 7 December 2026.
 
 ## Scope
 
 - It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the datagrams of UDP, plus standalone bridging of already-open stream pairs via `Bridge`.
 - It has the same notions for all of them: a connection, a synchronous decision function of the caller, a concurrency limit, per-connection transport controls (`idle`, `max_duration`, `max_bytes`, `keepalive`), live atomic counters (`Stats`), graceful draining (`drain`), and immediate stop on `Drop`.
 - It serves a socket that it is given, in whatever network that socket lives, on an `epoll` loop of its own.
-- It is a library, and a command that does the plain case from configuration files, environment variables, and CLI arguments via `clic` 1.0.
+- It is a library, and a command that does the plain case from configuration files, environment variables, and CLI arguments via `clic` 1.1.
 - It does not open the other connection or decide where it leads in the library. The caller's function does.
 - It does not parse protocols, terminate TLS, or rewrite what a connection carries.
 - It does not carry what is none of these, such as Unix datagram sockets.
@@ -47,7 +47,7 @@ This describes the crate on 6 December 2026.
 ### UDP (`udp`)
 
 - Sessions are keyed by `(sender, local_ip)` with `IP_PKTINFO` / `IPV6_RECVPKTINFO`.
-- Incoming datagrams on the served socket are pulled in pre-allocated batches of up to 16 per `recvmmsg(2)` syscall (`src/datagram.rs`).
+- Incoming datagrams on the served socket are pulled in pre-allocated batches of up to 16 per `recvmmsg(2)` syscall, and replies from destination sockets are received via `recvmmsg(2)` and coalesced across ready sessions into `sendmmsg(2)` batches with per-message `IP_PKTINFO`/`IPV6_RECVPKTINFO` (`src/datagram.rs`).
 - `udp::Connection` exposes `number()`, `from()`, `to()`, `first()`, `idle(Duration)`, `max_duration(Duration)`, `max_bytes(u64)`, `on_end(...)`, and `join(UdpSocket)`.
 - Up to 64 pre-join datagrams are buffered and flushed on the `epoll` thread in exact arrival order before live datagrams enter `State::Open`.
 - Asynchronous ICMP errors (`ConnectionRefused`, `HostUnreachable`, `NetworkUnreachable`, `EMSGSIZE`) are ignored on receive and retried once on send.
@@ -60,11 +60,11 @@ This describes the crate on 6 December 2026.
 - `vsock::{serve, Addr, ParseAddrError, VsockListener, VsockStream, Connection, CID_ANY, CID_HYPERVISOR, CID_LOCAL, CID_HOST, PORT_ANY}`
 - `udp::{serve, bind_reuseport, connect_from, Connection}`
 - Root exports: `Serving`, `Stats`, `Bridge`, `Pair`, `Connection`, `Stream`.
-- Feature `command` (default on) builds the `wire` binary using `clic` 1.0 (zero-`serde`) and `humantime`. Without it, the crate depends on `libc` and `rustix` alone.
+- Feature `command` (default on) builds the `wire` binary using `clic` 1.1 (zero-`serde`) and `humantime`. Without it, the crate depends on `libc` and `rustix` alone.
 
 ## The command
 
-Root command driven by `clic` 1.0 (`#[derive(Clic)]`, `overrides = "both"`).
+Root command driven by `clic` 1.1 (`#[derive(Clic)]`, `overrides = "both"`).
 
 **Global options**
 
@@ -77,7 +77,7 @@ Root command driven by `clic` 1.0 (`#[derive(Clic)]`, `overrides = "both"`).
 **Live reload (`SIGHUP`) & control socket**
 
 - `SIGHUP` reloads `-c`/`--config` (or `WIRE_CONFIG`) files only. When no config file was given at startup, `SIGHUP` logs `SIGHUP ignored: no config file was given` to `stderr` and changes nothing.
-- On config-file reload: unchanged forwards stay untouched; target/limit-only changes hot-swap in place via `RwLock<Route>` with zero listener downtime; new forwards are bound upfront before mutating anything; removed config forwards stop/drain; listener-setting changes rebind; control-added forwards are preserved; invalid configs or bind failures leave all running forwards untouched.
+- On config-file reload: unchanged forwards stay untouched; target/limit-only changes hot-swap in place via `RwLock<Route>` and Unix socket `mode` changes `chmod` in place with zero listener downtime; new forwards are bound upfront before mutating anything; removed config forwards stop/drain; listener-setting changes rebind; control-added forwards are preserved; invalid configs or bind failures leave all running forwards untouched.
 - `--control <path>` runs on the main thread's `poll` loop alongside `signalfd` with a 2-second client timeout, an 8 KiB line limit, `0o600` permissions, and inode-checked cleanup on exit. Supports `add <name> <key=value>...`, `drop <name> [drain=<duration>]`, `list`, and `stats [name]`.
 
 **`[forwards.<name>]` keys**
@@ -95,6 +95,7 @@ Root command driven by `clic` 1.0 (`#[derive(Clic)]`, `overrides = "both"`).
 | `max_bytes` | `u64` | none | Cumulative per-connection byte cap |
 | `keepalive` | duration | none | TCP keepalive idle duration (`Keepalive::from_idle`; refused for UDP) |
 | `source` | IP address | none | Outbound local bind IP (TCP/UDP destinations only) |
+| `mode` | octal string | none | Permission bits (`0000`–`0777`, e.g. `"0660"`) for a Unix listening socket |
 
 **Validation & exit codes**
 
@@ -114,13 +115,15 @@ Root command driven by `clic` 1.0 (`#[derive(Clic)]`, `overrides = "both"`).
 - `src/tcp.rs`: TCP facade (`Connection`, `Keepalive`, `bind_reuseport`, `connect_from`, `serve`).
 - `src/unix.rs`: Unix stream socket facade (`Connection`, `serve`).
 - `src/vsock.rs`: pure-`libc` Linux `AF_VSOCK` `Addr`, `VsockListener`, `VsockStream`, `Connection`, and `serve`.
-- `src/datagram.rs`: pre-allocated `recvmmsg(2)` batch receiver and `IP_PKTINFO`/`IPV6_RECVPKTINFO` sender.
-- `src/udp.rs`: single-`epoll` UDP server with `recvmmsg` batching, per-connection limits, `stats`, `drain`, `bind_reuseport`, and `connect_from`.
-- `src/main.rs`: `wire` CLI via `clic` 1.0 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, `workers`, `source`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
+- `src/datagram.rs`: pre-allocated `recvmmsg(2)` ingress batch receiver and zero-copy `recvmmsg(2)`/`sendmmsg(2)` reply slab with `IP_PKTINFO`/`IPV6_RECVPKTINFO`.
+- `src/udp.rs`: single-`epoll` UDP server with `recvmmsg`/`sendmmsg` batching, per-connection limits, `stats`, `drain`, `bind_reuseport`, and `connect_from`.
+- `src/main.rs`: `wire` CLI via `clic` 1.1 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
 - `src/control.rs`: CLI-only owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
 - `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `trial/mod.rs`.
 
 ## Decisions
+
+- **Unix listener `mode`, UDP `sendmmsg(2)` reply batching, `clic` 1.1, and `v0.2.0`.** On 7 December 2026 the owner approved adding optional octal `mode` (`0000`–`0777`) on CLI Unix listeners (with in-place `SIGHUP` `chmod` and `--control` support), coalesced `recvmmsg(2)`/`sendmmsg(2)` batching on the UDP reply path, upgrading `clic` to `v1.1.0`, and releasing `v0.2.0`.
 
 - **`SIGHUP` config reload + optional `--control` Unix socket.** On 6 December 2026 the owner approved adding both `SIGHUP` reload (explicitly reloading `-c` config files only, ignoring with a clear notice when no config file was given) and an optional `--control <path>` (`0o600`) Unix socket for dynamic `add`/`drop`/`list`/`stats` commands in dynamic environments.
 - **Full L4 transport feature set (zero new dependencies).** On 6 December 2026 the owner approved adding graceful `drain`, live `Stats`, per-connection `idle`/`max_duration`/`max_bytes`/`keepalive`, standalone `Bridge`, Linux `AF_VSOCK` streams, `SO_REUSEPORT` multi-core workers, UDP `recvmmsg` batching, outbound `source` bind IP, and CLI `-q`/`--format json`/`--drain`.

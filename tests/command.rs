@@ -136,7 +136,7 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
 
 /// JSON config files, bare `key=value` overrides, `--unset`, built-in
 /// `--help`/`--print-config` meta-flags, and exit code 2 on CLI usage errors
-/// all work via `clic` 1.0.
+/// all work via `clic` 1.1.
 #[test]
 fn supports_json_config_unset_bare_overrides_and_meta_flags() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -258,6 +258,25 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
             "`source` requires a TCP or UDP destination",
         ),
         (
+            "mode-tcp",
+            format!("{free}\n{to}\nmode = \"0660\"\n"),
+            "`mode` is only for a Unix listening socket",
+        ),
+        (
+            "mode-bad-octal",
+            format!(
+                "[forwards.u]\nlisten = \"./command-never-created.sock\"\n{to}\nmode = \"0888\"\n"
+            ),
+            "not a valid octal mode",
+        ),
+        (
+            "mode-overflow",
+            format!(
+                "[forwards.u]\nlisten = \"./command-never-created.sock\"\n{to}\nmode = \"1777\"\n"
+            ),
+            "exceeds 0777",
+        ),
+        (
             "vsock-udp",
             format!("{free}\nto = \"vsock://1:9000\"\nprotocol = \"udp\"\n"),
             "vsock socket carries a stream",
@@ -323,7 +342,7 @@ fn either_end_of_a_forward_may_be_a_unix_socket() {
     });
     let file = folder.join("forward.toml");
     let text = format!(
-        "[forwards.in]\nlisten = \"./in.sock\"\nto = \"{to}\"\n\n\
+        "[forwards.in]\nlisten = \"./in.sock\"\nto = \"{to}\"\nmode = \"0660\"\n\n\
          [forwards.out]\nlisten = \"127.0.0.1:0\"\nto = \"./out.sock\"\n"
     );
     fs::write(&file, text).unwrap();
@@ -342,6 +361,28 @@ fn either_end_of_a_forward_may_be_a_unix_socket() {
     assert_eq!(other, from);
     let listening = line();
     let from_tcp = listening.strip_prefix("listening on ").expect("where");
+
+    // Verify initial Unix socket permissions and in-place SIGHUP chmod.
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(&inside).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+        let ino_before = meta.ino();
+
+        fs::write(
+            &file,
+            format!(
+                "[forwards.in]\nlisten = \"./in.sock\"\nto = \"{to}\"\nmode = \"0600\"\n\n\
+                 [forwards.out]\nlisten = \"127.0.0.1:0\"\nto = \"./out.sock\"\n"
+            ),
+        )
+        .unwrap();
+        forward.reload();
+        assert_eq!(line(), "reloaded");
+        let after = fs::symlink_metadata(&inside).unwrap();
+        assert_eq!(after.permissions().mode() & 0o777, 0o600);
+        assert_eq!(after.ino(), ino_before, "SIGHUP chmod should not rebind");
+    }
 
     let mut client = UnixStream::connect(&inside).unwrap();
     client.write_all(b"ping").unwrap();
@@ -722,6 +763,32 @@ fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
     row.clear();
     reader.read_line(&mut row).unwrap();
     assert_eq!(row, "web active=0 accepted=1 joined=1 sent=4 received=8\n");
+
+    // Add a Unix forward dynamically with explicit `mode=0600` and drop it.
+    let dyn_sock = folder.join("dyn.sock");
+    let added_unix = ask_ctl(
+        &mut reader,
+        &mut writer,
+        &format!(
+            "add unix listen={} to={backend} mode=0600",
+            dyn_sock.display()
+        ),
+    );
+    assert_eq!(added_unix, format!("ok unix {}\n", dyn_sock.display()));
+    assert_eq!(
+        forward.line(),
+        Some(format!("listening on {}", dyn_sock.display()))
+    );
+    assert_eq!(
+        fs::symlink_metadata(&dyn_sock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(ask_ctl(&mut reader, &mut writer, "drop unix"), "ok unix\n");
+    assert!(!dyn_sock.exists());
 
     // Drop the forward dynamically and verify the port closes.
     assert_eq!(ask_ctl(&mut reader, &mut writer, "drop web"), "ok web\n");

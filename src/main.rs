@@ -18,7 +18,7 @@ use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
 };
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -84,7 +84,38 @@ pub(crate) struct Forward {
     pub(crate) keepalive: Option<Span>,
     /// Local IP address to bind outbound TCP or UDP connections to.
     pub(crate) source: Option<IpAddr>,
+    /// Octal permission mode for a listening Unix socket (e.g. `"0660"`).
+    pub(crate) mode: Option<FileMode>,
 }
+
+/// Octal permission bits for a listening Unix socket, such as `"0660"` or
+/// `"600"`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileMode(pub(crate) u32);
+
+impl FromStr for FileMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<FileMode, Self::Err> {
+        let digits = text
+            .strip_prefix("0o")
+            .or_else(|| text.strip_prefix("0O"))
+            .unwrap_or(text);
+        if digits.is_empty() || !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(format!(
+                "`{text}` is not a valid octal mode (expected e.g. `0660`)"
+            ));
+        }
+        let bits = u32::from_str_radix(digits, 8)
+            .map_err(|_| format!("mode `{text}` exceeds 0777 (expected 0000..=0777)"))?;
+        if bits > 0o777 {
+            return Err(format!("mode `{text}` exceeds 0777 (expected 0000..=0777)"));
+        }
+        Ok(FileMode(bits))
+    }
+}
+
+clic::impl_value_from_str!(FileMode, "octal mode");
 
 /// A human-readable duration, such as `"300ms"`, `"10s"`, or `"2m"`.
 #[derive(Clone, Copy)]
@@ -156,6 +187,17 @@ struct ListenerSpec {
     max_connections: usize,
     workers: usize,
     idle: Option<Duration>,
+    mode: Option<u32>,
+}
+
+impl ListenerSpec {
+    fn same_binding(&self, other: &ListenerSpec) -> bool {
+        self.listen == other.listen
+            && self.protocol == other.protocol
+            && self.max_connections == other.max_connections
+            && self.workers == other.workers
+            && self.idle == other.idle
+    }
 }
 
 /// Formatting and verbosity settings for stdout event lines.
@@ -486,6 +528,7 @@ impl Manager {
         let mut to_add: Vec<(String, Checked)> = Vec::new();
         let mut to_rebind: Vec<(String, Checked)> = Vec::new();
         let mut to_hotswap: Vec<(String, Route)> = Vec::new();
+        let mut to_chmod: Vec<(String, PathBuf, u32)> = Vec::new();
         let mut to_remove: Vec<String> = Vec::new();
 
         for (name, active) in &self.forwards {
@@ -512,6 +555,21 @@ impl Manager {
                         to_hotswap.push((name, spec.route));
                     }
                 }
+                Some(active)
+                    if active.listener_spec.same_binding(&spec.listener_spec)
+                        && let (Listen::Path(path), Some(bits)) =
+                            (&spec.listener_spec.listen, spec.listener_spec.mode) =>
+                {
+                    to_chmod.push((name.clone(), path.clone(), bits));
+                    let current = active
+                        .route
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    if current != spec.route {
+                        to_hotswap.push((name, spec.route));
+                    }
+                }
                 Some(_) => to_rebind.push((name, spec)),
             }
         }
@@ -522,6 +580,18 @@ impl Manager {
             .into_iter()
             .map(|(name, spec)| Taken::new(spec).map(|taken| (name, taken)))
             .collect::<Result<Vec<_>, String>>()?;
+
+        // Apply Unix socket permission updates in place (zero downtime).
+        for (name, path, bits) in to_chmod {
+            if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(bits)) {
+                eprintln!(
+                    "wire: reload failed to chmod `{name}` ({}): {error}",
+                    path.display()
+                );
+            } else if let Some(active) = self.forwards.get_mut(&name) {
+                active.listener_spec.mode = Some(bits);
+            }
+        }
 
         // Apply hot-swaps (zero listener downtime).
         for (name, route) in to_hotswap {
@@ -745,6 +815,9 @@ pub(crate) fn validate_forward(name: &str, forward: Forward) -> Result<Checked, 
             "`source` requires a TCP or UDP destination address".into(),
         ));
     }
+    if forward.mode.is_some() && !matches!(listen_place, Place::Path(_)) {
+        return Err(wrong("`mode` is only for a Unix listening socket".into()));
+    }
 
     let listen = match listen_place {
         Place::Path(path) => Listen::Path(path),
@@ -794,6 +867,7 @@ pub(crate) fn validate_forward(name: &str, forward: Forward) -> Result<Checked, 
             max_connections: forward.max_connections,
             workers: forward.workers,
             idle: forward.idle.map(|s| s.0),
+            mode: forward.mode.map(|m| m.0),
         },
         route: Route {
             to,
@@ -840,7 +914,8 @@ impl Taken {
         Ok(match checked.listener_spec.listen {
             Listen::Path(ref path) => {
                 let taken = |error: io::Error| format!("{}: {error}", path.display());
-                let (listener, file) = listen_at(path).map_err(taken)?;
+                let (listener, file) =
+                    listen_at(path, checked.listener_spec.mode).map_err(taken)?;
                 Taken::Unix(listener, file, checked)
             }
             Listen::Vsock(addr) => {
@@ -1057,7 +1132,7 @@ fn next_number(seq: &AtomicU64, workers: usize, local: u64) -> u64 {
 /// Listens at the path of a Unix socket. A socket that is there and that
 /// nothing listens at any more is one that an earlier command left: it is
 /// removed first. Anything else that is there is not touched.
-pub(crate) fn listen_at(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
+pub(crate) fn listen_at(path: &Path, mode: Option<u32>) -> io::Result<(UnixListener, SocketFile)> {
     let left = fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket());
     let refused = |error: io::Error| error.kind() == io::ErrorKind::ConnectionRefused;
     if left && UnixStream::connect(path).is_err_and(refused) {
@@ -1070,6 +1145,9 @@ pub(crate) fn listen_at(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
         dev: meta.dev(),
         ino: meta.ino(),
     };
+    if let Some(bits) = mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(bits))?;
+    }
     Ok((listener, file))
 }
 
