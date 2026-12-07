@@ -2,6 +2,7 @@
 //! senders to servers that are on the loopback too.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -70,7 +71,10 @@ type Heard = Vec<(SocketAddr, Vec<u8>)>;
 
 impl Shout {
     fn at(address: &str) -> Shout {
-        let socket = UdpSocket::bind(address).unwrap();
+        Self::from_socket(UdpSocket::bind(address).unwrap())
+    }
+
+    fn from_socket(socket: UdpSocket) -> Shout {
         let address = socket.local_addr().unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let noted = Arc::clone(&heard);
@@ -298,25 +302,34 @@ fn zero_quiet_time_flushes_kept_datagrams_and_ends() {
 /// it.
 #[test]
 fn an_error_of_the_network_does_not_end_a_connection() {
-    // An address where nobody listens: a socket had it, and gave it back.
-    let nobody = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let to = nobody.local_addr().unwrap();
-    drop(nobody);
-    let (served, ended, serving) = serve("127.0.0.1", 64, NEVER_QUIET, to);
+    for attempt in 0..5 {
+        // Bind on a loopback address no other test uses so ephemeral
+        // `127.0.0.1:0` allocations cannot steal the port while it is closed.
+        let nobody = UdpSocket::bind("127.0.0.3:0").unwrap();
+        let to = nobody.local_addr().unwrap();
+        drop(nobody);
+        let (served, ended, serving) = serve("127.0.0.1", 64, NEVER_QUIET, to);
 
-    let sender = toward(served);
-    for _ in 0..3 {
-        sender.send(b"lost").unwrap();
-        thread::sleep(Duration::from_millis(50));
+        let sender = toward(served);
+        for _ in 0..3 {
+            sender.send(b"lost").unwrap();
+            thread::sleep(Duration::from_millis(50));
+        }
+        let socket = match UdpSocket::bind(to) {
+            Ok(socket) => socket,
+            Err(err) if err.kind() == ErrorKind::AddrInUse && attempt < 4 => continue,
+            Err(err) => panic!("failed to rebind {to}: {err}"),
+        };
+        let shout = Shout::from_socket(socket);
+        assert_eq!(ask(&sender, b"heard"), b"HEARD");
+        assert_eq!(shout.sources().len(), 1);
+
+        // One connection carried it all: the three that were lost count as sent.
+        drop(serving);
+        assert_eq!(ended.try_recv(), Ok((1, (17, 5))));
+        assert!(ended.try_recv().is_err());
+        return;
     }
-    let shout = Shout::at(&to.to_string());
-    assert_eq!(ask(&sender, b"heard"), b"HEARD");
-    assert_eq!(shout.sources().len(), 1);
-
-    // One connection carried it all: the three that were lost count as sent.
-    drop(serving);
-    assert_eq!(ended.try_recv(), Ok((1, (17, 5))));
-    assert!(ended.try_recv().is_err());
 }
 
 /// Dropping it ends every connection and closes the socket, and returns
