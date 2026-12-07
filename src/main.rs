@@ -331,18 +331,18 @@ fn main() -> ExitCode {
         }
     };
 
-    let (mut manager, control_server) = match startup(parsed.value, control_path.as_deref(), output)
-    {
-        Ok(started) => started,
-        Err(error) => {
-            eprintln!("wire: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (mut manager, mut control_server) =
+        match startup(parsed.value, control_path.as_deref(), output) {
+            Ok(started) => started,
+            Err(error) => {
+                eprintln!("wire: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     run_event_loop(
         &signals,
-        control_server.as_ref(),
+        control_server.as_mut(),
         &mut manager,
         has_config_files,
         &args,
@@ -387,25 +387,32 @@ fn startup(
 
 fn run_event_loop(
     signals: &OwnedFd,
-    control: Option<&ControlServer>,
+    mut control: Option<&mut ControlServer>,
     manager: &mut Manager,
     has_config_files: bool,
     args: &[OsString],
     vars: &[(OsString, OsString)],
     drain: Option<Duration>,
 ) {
+    let mut ctl_revents: Vec<PollFlags> = Vec::new();
     loop {
-        let mut watch = Vec::with_capacity(2);
+        let extra = control.as_ref().map_or(0, |c| 1 + c.client_count());
+        let mut watch = Vec::with_capacity(1 + extra);
         watch.push(PollFd::new(signals, PollFlags::IN));
-        if let Some(ctl) = control {
-            watch.push(PollFd::new(ctl, PollFlags::IN));
+        if let Some(ctl) = control.as_deref() {
+            ctl.push_poll_fds(&mut watch);
         }
         match poll(&mut watch, None) {
             Ok(_) => {}
             Err(Errno::INTR) => continue,
             Err(_) => return,
         }
-        if !watch[0].revents().is_empty() {
+        let sig_ready = !watch[0].revents().is_empty();
+        ctl_revents.clear();
+        ctl_revents.extend(watch[1..].iter().map(PollFd::revents));
+        drop(watch);
+
+        if sig_ready {
             match read_signal(signals) {
                 Some(sig) if sig == libc::SIGHUP as u32 => {
                     if !has_config_files {
@@ -418,10 +425,8 @@ fn run_event_loop(
                 None => {}
             }
         }
-        if let Some(ctl) = control
-            && watch.get(1).is_some_and(|p| !p.revents().is_empty())
-        {
-            ctl.accept_and_serve(manager);
+        if let Some(ctl) = control.as_deref_mut() {
+            ctl.handle_events(&ctl_revents, manager);
         }
     }
 }
