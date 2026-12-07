@@ -43,6 +43,16 @@ impl Trial {
         self.printed.recv_timeout(PATIENCE).ok()
     }
 
+    /// Sends `SIGTERM` to the running command without waiting for it.
+    pub fn terminate(&self) {
+        if let Ok(pid) = libc::pid_t::try_from(self.command.id()) {
+            // SAFETY: `pid` is the positive process ID of our own child.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+
     /// Waits for the command to end by itself. Returns its status, which is
     /// `None` when a signal ended it, and what it wrote on its standard
     /// error. The whole is `None` when it goes on for five seconds.

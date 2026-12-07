@@ -1,25 +1,26 @@
-//! UDP: serves a socket, and joins the datagrams of each sender to the
-//! socket that the caller's function opens for them.
+//! UDP: serves a socket on a single `epoll` loop, and joins the datagrams
+//! of each sender to the socket that the caller's function opens for them.
 //!
 //! UDP has no connections, so one is made of all the datagrams that one
 //! sender writes to one address of the socket. It starts with the first of
 //! them, and ends when neither side has sent anything for a while.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io::{self, ErrorKind};
-use std::mem;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::buffer::spare_capacity;
+use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
 use rustix::io::Errno;
 
-use crate::Serving;
 use crate::datagram::{self, Received};
+use crate::idle::{self, Idle};
+use crate::workers::Workers;
+use crate::{OnEnd, Serving, Wake};
 
 /// More bytes than a datagram of UDP can carry.
 const LONGEST: usize = 65536;
@@ -28,22 +29,55 @@ const LONGEST: usize = 65536;
 /// not joined its connection yet. The ones that come beyond are lost.
 const KEPT: usize = 64;
 
+/// Token for the `eventfd` that wakes the `epoll` loop.
+const WAKE: u64 = 0;
+
+/// Token for the served UDP socket.
+const SOCKET: u64 = 1;
+
+/// Maximum datagrams read from one socket per `epoll` event before yielding
+/// to other ready sockets.
+const DATAGRAM_BATCH: usize = 64;
+
+/// Maximum `epoll` events pulled per wait call.
+const EVENT_BATCH: usize = 64;
+
+/// Pause after a transient receive error on the served socket.
+const SOCKET_PAUSE: Duration = Duration::from_millis(50);
+
 /// Who a connection is with: the sender, and the address of the socket that
 /// it writes to.
 type Ends = (SocketAddr, Option<IpAddr>);
 
 /// The datagrams of one sender, which the caller's function decides what to
-/// do with. They are lost once the function has returned, and the sender's
-/// next datagram starts a new connection.
-#[derive(Debug)]
-pub struct Connection<'a> {
+/// do with.
+///
+/// Calling [`join`](Self::join) hands the destination socket off immediately
+/// to the serving loop (which flushes buffered datagrams in arrival order
+/// first) and frees the worker thread. Returning without joining discards
+/// the buffered datagrams, and the sender's next datagram starts a new
+/// connection.
+pub struct Connection {
     number: u64,
     ends: Ends,
-    carried: &'a Carried,
-    served: &'a Served<'a>,
+    first: Vec<u8>,
+    on_end: Option<OnEnd>,
+    inbox: Arc<Inbox>,
+    handed_off: bool,
 }
 
-impl Connection<'_> {
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("number", &self.number)
+            .field("from", &self.ends.0)
+            .field("to", &self.ends.1)
+            .field("first_len", &self.first.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connection {
     /// The number of the connection. They are numbered from 1, in the order
     /// their first datagrams came.
     pub fn number(&self) -> u64 {
@@ -55,53 +89,53 @@ impl Connection<'_> {
         self.ends.0
     }
 
-    /// Joins the connection to `destination`, a socket that is connected to
-    /// where the datagrams go: sends it each datagram of the sender, the
-    /// ones that came meanwhile first, and sends the sender each datagram
-    /// that comes back, from the address the sender wrote to.
-    ///
-    /// It ends when neither side has sent anything for the time the socket
-    /// is served with, or when the serving stops. Returns how many bytes
-    /// went to the destination, and how many came back.
-    ///
-    /// A datagram that cannot be sent on at once is lost, as UDP allows. An
-    /// error that the network reports for an earlier datagram, such as
-    /// nobody listening at the destination, does not end the connection.
-    pub fn join(self, destination: UdpSocket) -> (u64, u64) {
-        let Connection {
-            ends: (from, to),
-            carried,
-            served,
-            ..
-        } = self;
-        // The serving thread sends to it, and must never wait for it.
-        if destination.set_nonblocking(true).is_err() {
-            return (0, 0);
-        }
-        let destination = Arc::new(destination);
-        let open = Way::Open(Arc::clone(&destination));
-        if let Way::Kept(kept) = mem::replace(&mut *carried.way(), open) {
-            for datagram in &kept {
-                carried.send(served, &destination, datagram);
-            }
-        }
+    /// The local address of the served socket that the first datagram was
+    /// sent to, when the system reported it.
+    pub fn to(&self) -> Option<IpAddr> {
+        self.ends.1
+    }
 
-        let mut received = 0;
-        let mut buffer = vec![0u8; LONGEST];
-        while let Some(length) = carried.answer(served, &destination, &mut buffer) {
-            let answer = buffer.get(..length).unwrap_or_default();
-            if datagram::send(served.socket, answer, from, to).is_ok() {
-                received += length as u64;
-            }
-            carried.touch(served);
-        }
-        *carried.way() = Way::Ended;
-        (carried.sent.load(Ordering::Relaxed), received)
+    /// The payload of the first datagram that started this connection.
+    pub fn first(&self) -> &[u8] {
+        &self.first
+    }
+
+    /// Registers a function to run once the joined connection has ended,
+    /// with the bytes that went to the destination and the bytes that came
+    /// back.
+    ///
+    /// It runs on the serving loop thread, so it should stay brief and
+    /// non-blocking. It is not called if the connection is never joined.
+    pub fn on_end(mut self, f: impl FnOnce(u64, u64) + Send + 'static) -> Self {
+        self.on_end = Some(Box::new(f));
+        self
+    }
+
+    /// Joins the connection to `destination`, a socket that is connected to
+    /// where the datagrams go: hands it off immediately to the serving loop,
+    /// which sends the buffered datagrams in arrival order first, forwards
+    /// later datagrams from the sender, and relays answers back from the
+    /// address the sender wrote to.
+    pub fn join(mut self, destination: UdpSocket) {
+        self.handed_off = true;
+        self.inbox.push(Command::Join {
+            id: self.number,
+            destination,
+            on_end: self.on_end.take(),
+        });
     }
 }
 
-/// Serves `socket` on threads of its own: gives each new sender's datagrams
-/// to `each`, as one connection, on a thread of that connection.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            self.inbox.push(Command::Closed(self.number));
+        }
+    }
+}
+
+/// Serves `socket` on an `epoll` loop: gives each new sender's datagrams
+/// to `each`, as one connection, on a cached worker thread.
 ///
 /// The socket may be in any network. A connection that is joined ends when
 /// neither side has sent anything for `idle`. No more than
@@ -111,242 +145,461 @@ pub fn serve(
     socket: UdpSocket,
     max_connections: usize,
     idle: Duration,
-    each: impl Fn(Connection<'_>) + Send + Sync + 'static,
+    each: impl Fn(Connection) + Send + Sync + 'static,
 ) -> io::Result<Serving> {
     // A datagram that has gone before it is read must not hold the serving
-    // thread, which would then miss the order to stop.
+    // loop.
     socket.set_nonblocking(true)?;
     datagram::say_local_address(&socket)?;
-    Serving::start(move |stopped, _| run(&socket, &stopped, max_connections, idle, &each))
+    let wake = Arc::new(Wake::new()?);
+    let epoll = epoll::create(CreateFlags::CLOEXEC)?;
+    epoll::add(&epoll, &*wake, EventData::new_u64(WAKE), EventFlags::IN)?;
+    let socket_armed = max_connections > 0;
+    if socket_armed {
+        epoll::add(&epoll, &socket, EventData::new_u64(SOCKET), EventFlags::IN)?;
+    }
+    let loop_wake = Arc::clone(&wake);
+    Serving::spawn(wake, move || {
+        let inbox = Arc::new(Inbox::new(Arc::clone(&loop_wake)));
+        let workers = Workers::new(each);
+        let mut engine = Engine {
+            epoll,
+            socket: Some(socket),
+            socket_armed,
+            socket_resume: None,
+            wake: loop_wake,
+            max_connections,
+            next_id: 0,
+            idle: Idle::new(idle),
+            by_ends: HashMap::new(),
+            sessions: HashMap::new(),
+            buffer: vec![0u8; LONGEST],
+            inbox,
+            workers,
+        };
+        engine.run();
+    })
 }
 
-/// What the threads of one serving share.
-#[derive(Debug)]
-struct Served<'a> {
-    socket: &'a UdpSocket,
-    /// Readable once the serving is to stop.
-    stopped: &'a UnixStream,
-    idle: Duration,
-    /// When the serving started, which the time of a datagram is counted
-    /// from.
-    started: Instant,
-    connections: Mutex<HashMap<Ends, Arc<Carried>>>,
+enum Command {
+    Join {
+        id: u64,
+        destination: UdpSocket,
+        on_end: Option<OnEnd>,
+    },
+    Closed(u64),
 }
 
-/// What one connection carries toward its destination.
-#[derive(Debug)]
-struct Carried {
-    way: Mutex<Way>,
-    /// How many bytes went to the destination.
-    sent: AtomicU64,
-    /// When a datagram last went either way, in milliseconds since the
-    /// serving started.
-    last: AtomicU64,
+struct Inbox {
+    wake: Arc<Wake>,
+    queue: Mutex<VecDeque<Command>>,
 }
 
-/// Where the datagrams of a sender go.
-#[derive(Debug)]
-enum Way {
-    /// The caller's function has not joined the connection yet, and they
-    /// are kept.
-    Kept(Vec<Vec<u8>>),
-    /// To this socket.
-    Open(Arc<UdpSocket>),
-    /// Nowhere: the connection has ended.
-    Ended,
-}
-
-/// Gives each new sender a connection and a thread, and each datagram to
-/// the connection of its sender, until the serving is to stop. Then waits
-/// for the threads, which each see that it stops.
-fn run(
-    socket: &UdpSocket,
-    stopped: &UnixStream,
-    max_connections: usize,
-    idle: Duration,
-    each: &(dyn Fn(Connection<'_>) + Sync),
-) {
-    let served = Served {
-        socket,
-        stopped,
-        idle,
-        started: Instant::now(),
-        connections: Mutex::default(),
-    };
-    let served = &served;
-    thread::scope(|scope| {
-        let mut number = 0;
-        let mut buffer = vec![0u8; LONGEST];
-        while let Some(received) = served.next(&mut buffer) {
-            let Received { length, from, to } = received;
-            let datagram = buffer.get(..length).unwrap_or_default();
-            let ends = (from, to);
-            let known = served.connections().get(&ends).cloned();
-            if let Some(carried) = known {
-                carried.take(served, datagram);
-                continue;
-            }
-            if served.connections().len() >= max_connections {
-                continue;
-            }
-            number += 1;
-            let carried = Arc::new(Carried {
-                way: Mutex::new(Way::Kept(vec![datagram.to_vec()])),
-                sent: AtomicU64::new(0),
-                last: AtomicU64::new(served.now()),
-            });
-            served.connections().insert(ends, Arc::clone(&carried));
-            let carrying = thread::Builder::new().spawn_scoped(scope, move || {
-                each(Connection {
-                    number,
-                    ends,
-                    carried: &carried,
-                    served,
-                });
-                *carried.way() = Way::Ended;
-                served.connections().remove(&ends);
-            });
-            if carrying.is_err() {
-                // No thread could be started, so the datagram is lost.
-                served.connections().remove(&ends);
-            }
+impl Inbox {
+    fn new(wake: Arc<Wake>) -> Inbox {
+        Inbox {
+            wake,
+            queue: Mutex::new(VecDeque::new()),
         }
-    });
+    }
+
+    fn push(&self, command: Command) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(command);
+        self.wake.notify();
+    }
+
+    fn drain(&self, out: &mut Vec<Command>) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        out.extend(queue.drain(..));
+    }
 }
 
-impl Served<'_> {
-    /// Waits for the next datagram, or `None` when the serving is to stop.
-    fn next(&self, buffer: &mut [u8]) -> Option<Received> {
-        loop {
-            // The order to stop is looked for before each datagram, so that
-            // a socket that is never quiet cannot hide it.
-            let mut watch = [
-                PollFd::new(self.stopped, PollFlags::IN),
-                PollFd::new(self.socket, PollFlags::IN),
-            ];
-            match poll(&mut watch, None) {
+struct Session {
+    ends: Ends,
+    state: State,
+}
+
+enum State {
+    /// Waiting for the caller's decision function to join or drop.
+    Pending(Vec<Vec<u8>>),
+    /// Joined and multiplexed on the `epoll` loop.
+    Open {
+        dest: UdpSocket,
+        sent: u64,
+        received: u64,
+        last: Instant,
+        on_end: Option<OnEnd>,
+    },
+}
+
+struct Engine<F> {
+    epoll: OwnedFd,
+    socket: Option<UdpSocket>,
+    socket_armed: bool,
+    socket_resume: Option<Instant>,
+    wake: Arc<Wake>,
+    max_connections: usize,
+    next_id: u64,
+    idle: Idle,
+    by_ends: HashMap<Ends, u64>,
+    sessions: HashMap<u64, Session>,
+    buffer: Vec<u8>,
+    inbox: Arc<Inbox>,
+    workers: Workers<Connection, F>,
+}
+
+impl<F> Engine<F>
+where
+    F: Fn(Connection) + Send + Sync + 'static,
+{
+    fn run(&mut self) {
+        let mut events: Vec<Event> = Vec::with_capacity(EVENT_BATCH);
+        let mut commands: Vec<Command> = Vec::new();
+        while !self.wake.is_stopped() {
+            let now = Instant::now();
+            self.resume_socket_if_due(now);
+            self.expire_idle(now);
+            let timeout = self.next_timeout(now);
+            let spec = idle::timespec(timeout);
+            events.clear();
+            match epoll::wait(&self.epoll, spare_capacity(&mut events), spec.as_ref()) {
                 Ok(_) => {}
                 Err(Errno::INTR) => continue,
                 // A thread that can no longer watch its sockets stops serving.
-                Err(_) => return None,
+                Err(_) => break,
             }
-            if !watch[0].revents().is_empty() {
-                return None;
+            for event in events.drain(..) {
+                match event.data.u64() {
+                    WAKE => {
+                        self.wake.drain();
+                        if self.wake.is_stopped() {
+                            break;
+                        }
+                        self.process_inbox(&mut commands);
+                    }
+                    SOCKET => self.receive_incoming(),
+                    token => self.receive_answer(token - 1),
+                }
             }
-            match datagram::receive(self.socket, buffer) {
-                Ok(received) => return Some(received),
-                Err(error) if not_now(&error) => {}
-                Err(_) => {
-                    // The socket cannot be read for now. Wait a moment, or
-                    // for the order to stop.
-                    let pause = Timespec {
-                        tv_sec: 0,
-                        tv_nsec: 50_000_000,
+        }
+        self.shutdown(&mut commands);
+    }
+
+    fn next_timeout(&self, now: Instant) -> Option<Duration> {
+        let resume = self
+            .socket_resume
+            .map(|at| at.saturating_duration_since(now));
+        let quiet = self.idle.next_timeout(now);
+        idle::earlier(resume, quiet)
+    }
+
+    fn resume_socket_if_due(&mut self, now: Instant) {
+        if let Some(at) = self.socket_resume
+            && now >= at
+        {
+            self.socket_resume = None;
+            if let Some(socket) = self.socket.as_ref()
+                && !self.socket_armed
+                && epoll::add(
+                    &self.epoll,
+                    socket,
+                    EventData::new_u64(SOCKET),
+                    EventFlags::IN,
+                )
+                .is_ok()
+            {
+                self.socket_armed = true;
+            }
+        }
+    }
+
+    fn receive_incoming(&mut self) {
+        for _ in 0..DATAGRAM_BATCH {
+            let Some(socket) = self.socket.as_ref() else {
+                return;
+            };
+            match datagram::receive(socket, &mut self.buffer) {
+                Ok(Received { length, from, to }) => {
+                    let ends = (from, to);
+                    let datagram = self.buffer.get(..length).unwrap_or_default();
+                    if let Some(&id) = self.by_ends.get(&ends) {
+                        if let Some(session) = self.sessions.get_mut(&id) {
+                            match &mut session.state {
+                                State::Pending(kept) if kept.len() < KEPT => {
+                                    kept.push(datagram.to_vec());
+                                }
+                                State::Pending(_) => {}
+                                State::Open {
+                                    dest, sent, last, ..
+                                } => {
+                                    if send_to_dest(dest, datagram).is_ok() {
+                                        *sent += datagram.len() as u64;
+                                    }
+                                    // A sender that goes on writing keeps its connection.
+                                    *last = Instant::now();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if self.sessions.len() >= self.max_connections {
+                        continue;
+                    }
+                    self.next_id += 1;
+                    let id = self.next_id;
+                    let first = datagram.to_vec();
+                    let connection = Connection {
+                        number: id,
+                        ends,
+                        first: first.clone(),
+                        on_end: None,
+                        inbox: Arc::clone(&self.inbox),
+                        handed_off: false,
                     };
-                    let mut stop = [PollFd::new(self.stopped, PollFlags::IN)];
-                    let _ = poll(&mut stop, Some(&pause));
+                    self.by_ends.insert(ends, id);
+                    self.sessions.insert(
+                        id,
+                        Session {
+                            ends,
+                            state: State::Pending(vec![first]),
+                        },
+                    );
+                    if !self.workers.submit(connection) {
+                        // No worker thread could be started, so the datagram is lost.
+                        self.by_ends.remove(&ends);
+                        self.sessions.remove(&id);
+                    }
+                }
+                Err(error) if not_now(&error) => break,
+                Err(_) => {
+                    if let Some(socket) = self.socket.as_ref()
+                        && self.socket_armed
+                    {
+                        let _ = epoll::delete(&self.epoll, socket);
+                        self.socket_armed = false;
+                    }
+                    self.socket_resume = Some(Instant::now() + SOCKET_PAUSE);
+                    break;
                 }
             }
         }
     }
 
-    /// The time now, in milliseconds since the serving started.
-    fn now(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    fn process_inbox(&mut self, commands: &mut Vec<Command>) {
+        commands.clear();
+        self.inbox.drain(commands);
+        for command in commands.drain(..) {
+            match command {
+                Command::Closed(id) => {
+                    if let Some(session) = self.sessions.remove(&id) {
+                        self.by_ends.remove(&session.ends);
+                    }
+                }
+                Command::Join {
+                    id,
+                    destination,
+                    on_end,
+                } => self.on_join(id, destination, on_end),
+            }
+        }
     }
 
-    /// Locks the connections, whatever happened to a thread that held them
-    /// before.
-    fn connections(&self) -> MutexGuard<'_, HashMap<Ends, Arc<Carried>>> {
-        self.connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn on_join(&mut self, id: u64, destination: UdpSocket, on_end: Option<OnEnd>) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            if let Some(f) = on_end {
+                f(0, 0);
+            }
+            return;
+        };
+        if destination.set_nonblocking(true).is_err() {
+            let ends = session.ends;
+            self.sessions.remove(&id);
+            self.by_ends.remove(&ends);
+            if let Some(f) = on_end {
+                f(0, 0);
+            }
+            return;
+        }
+        // Flush buffered datagrams right here on the `epoll` thread before
+        // accepting live datagrams into `State::Open`, preserving arrival order.
+        let mut sent = 0u64;
+        if let State::Pending(kept) = &mut session.state {
+            for datagram in kept.drain(..) {
+                if send_to_dest(&destination, &datagram).is_ok() {
+                    sent += datagram.len() as u64;
+                }
+            }
+        }
+        if self.idle.limit().is_zero() {
+            let ends = session.ends;
+            self.sessions.remove(&id);
+            self.by_ends.remove(&ends);
+            if let Some(f) = on_end {
+                f(sent, 0);
+            }
+            return;
+        }
+        if epoll::add(
+            &self.epoll,
+            &destination,
+            EventData::new_u64(id + 1),
+            EventFlags::IN,
+        )
+        .is_err()
+        {
+            let ends = session.ends;
+            self.sessions.remove(&id);
+            self.by_ends.remove(&ends);
+            if let Some(f) = on_end {
+                f(sent, 0);
+            }
+            return;
+        }
+        let now = Instant::now();
+        session.state = State::Open {
+            dest: destination,
+            sent,
+            received: 0,
+            last: now,
+            on_end,
+        };
+        self.idle.schedule(id, now);
+    }
+
+    fn receive_answer(&mut self, id: u64) {
+        let Some(socket) = self.socket.as_ref() else {
+            return;
+        };
+        let mut failed = false;
+        if let Some(session) = self.sessions.get_mut(&id)
+            && let State::Open {
+                dest,
+                received,
+                last,
+                ..
+            } = &mut session.state
+        {
+            let (from, to) = session.ends;
+            for _ in 0..DATAGRAM_BATCH {
+                match dest.recv(&mut self.buffer) {
+                    Ok(length) => {
+                        let answer = self.buffer.get(..length).unwrap_or_default();
+                        if datagram::send(socket, answer, from, to).is_ok() {
+                            *received += length as u64;
+                        }
+                        *last = Instant::now();
+                    }
+                    Err(error) if not_now(&error) => break,
+                    // The network's word on an earlier datagram ends nothing.
+                    Err(error) if network_word(&error) => {}
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if failed {
+            self.finish(id);
+        }
+    }
+
+    fn expire_idle(&mut self, now: Instant) {
+        let mut expired = Vec::new();
+        let sessions = &self.sessions;
+        self.idle.expire(
+            now,
+            |id| match sessions.get(&id).map(|session| &session.state) {
+                Some(State::Open { last, .. }) => Some(*last),
+                _ => None,
+            },
+            |id| expired.push(id),
+        );
+        for id in expired {
+            self.finish(id);
+        }
+    }
+
+    fn finish(&mut self, id: u64) {
+        let Some(session) = self.sessions.remove(&id) else {
+            return;
+        };
+        self.by_ends.remove(&session.ends);
+        let ended = match session.state {
+            State::Open {
+                dest,
+                sent,
+                received,
+                on_end,
+                ..
+            } => {
+                let _ = epoll::delete(&self.epoll, &dest);
+                drop(dest);
+                Some((sent, received, on_end))
+            }
+            State::Pending(_) => None,
+        };
+        let sessions = &self.sessions;
+        self.idle
+            .compact(sessions.len(), |id| sessions.contains_key(&id));
+        if let Some((sent, received, Some(f))) = ended {
+            f(sent, received);
+        }
+    }
+
+    fn shutdown(&mut self, commands: &mut Vec<Command>) {
+        if let Some(socket) = self.socket.take() {
+            if self.socket_armed {
+                let _ = epoll::delete(&self.epoll, &socket);
+                self.socket_armed = false;
+            }
+            drop(socket);
+        }
+        let ids: Vec<u64> = self.sessions.keys().copied().collect();
+        for id in ids {
+            self.finish(id);
+        }
+        self.workers.shutdown();
+        commands.clear();
+        self.inbox.drain(commands);
+        for command in commands.drain(..) {
+            if let Command::Join {
+                destination,
+                on_end,
+                ..
+            } = command
+            {
+                drop(destination);
+                if let Some(f) = on_end {
+                    f(0, 0);
+                }
+            }
+        }
     }
 }
 
-impl Carried {
-    /// Takes one datagram of the sender: keeps it, sends it on, or loses it,
-    /// as the connection stands.
-    fn take(&self, served: &Served<'_>, datagram: &[u8]) {
-        match &mut *self.way() {
-            Way::Kept(kept) if kept.len() < KEPT => kept.push(datagram.to_vec()),
-            Way::Open(destination) => self.send(served, destination, datagram),
-            Way::Kept(_) | Way::Ended => {}
-        }
+/// Sends one datagram to a connected UDP destination, retrying once when
+/// the kernel reports an asynchronous ICMP error from an earlier datagram.
+fn send_to_dest(destination: &UdpSocket, datagram: &[u8]) -> io::Result<usize> {
+    let sent = destination.send(datagram);
+    if sent.as_ref().is_err_and(network_word) {
+        destination.send(datagram)
+    } else {
+        sent
     }
+}
 
-    /// Sends one datagram to the destination.
-    fn send(&self, served: &Served<'_>, destination: &UdpSocket, datagram: &[u8]) {
-        let refused = |sent: &io::Result<usize>| matches!(sent, Err(error) if error.kind() == ErrorKind::ConnectionRefused);
-        let mut sent = destination.send(datagram);
-        if refused(&sent) {
-            // That was the network's word on an earlier datagram, which the
-            // system gives in the place of sending this one.
-            sent = destination.send(datagram);
-        }
-        if sent.is_ok() {
-            self.sent
-                .fetch_add(datagram.len() as u64, Ordering::Relaxed);
-        }
-        // A sender that goes on writing keeps its connection.
-        self.touch(served);
-    }
-
-    /// Waits for the next datagram that comes back from the destination,
-    /// and returns its length. `None` means that the connection is over:
-    /// it has been quiet for too long, or the serving is to stop.
-    fn answer(
-        &self,
-        served: &Served<'_>,
-        destination: &UdpSocket,
-        buffer: &mut [u8],
-    ) -> Option<usize> {
-        loop {
-            let quiet = served
-                .now()
-                .saturating_sub(self.last.load(Ordering::Relaxed));
-            let left = served.idle.checked_sub(Duration::from_millis(quiet))?;
-            if left.is_zero() {
-                return None;
-            }
-            let left = Timespec {
-                tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
-                tv_nsec: left.subsec_nanos().into(),
-            };
-            let mut watch = [
-                PollFd::new(served.stopped, PollFlags::IN),
-                PollFd::new(destination, PollFlags::IN),
-            ];
-            match poll(&mut watch, Some(&left)) {
-                Ok(_) => {}
-                Err(Errno::INTR) => continue,
-                Err(_) => return None,
-            }
-            if !watch[0].revents().is_empty() {
-                return None;
-            }
-            if watch[1].revents().is_empty() {
-                continue;
-            }
-            match destination.recv(buffer) {
-                Ok(length) => return Some(length),
-                // The network's word on an earlier datagram ends nothing.
-                Err(error) if not_now(&error) => {}
-                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
-                Err(_) => return None,
-            }
-        }
-    }
-
-    /// Notes that a datagram went one way or the other.
-    fn touch(&self, served: &Served<'_>) {
-        self.last.store(served.now(), Ordering::Relaxed);
-    }
-
-    /// Locks the way, whatever happened to a thread that held it before.
-    fn way(&self) -> MutexGuard<'_, Way> {
-        self.way.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+/// Whether an error on a connected UDP socket is the network's asynchronous
+/// word about an earlier datagram (such as ICMP port/host/net unreachable or
+/// packet too big), which must not end the connection.
+fn network_word(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable
+    ) || error.raw_os_error() == Some(libc::EMSGSIZE)
 }
 
 /// Whether a socket that does not wait had nothing to give, or was

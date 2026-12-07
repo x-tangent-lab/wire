@@ -2,7 +2,7 @@
 //! senders to servers that are on the loopback too.
 
 use std::collections::BTreeSet;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,7 +17,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// A quiet time that no test reaches by accident.
 const NEVER_QUIET: Duration = Duration::from_secs(60);
 
-/// What the function of a connection tells once the connection has ended:
+/// What the completion callback of a connection tells once it has ended:
 /// its number, and the bytes it carried each way.
 type Ended = (u64, (u64, u64));
 
@@ -31,9 +31,14 @@ fn serve(
     to: SocketAddr,
 ) -> (SocketAddr, Receiver<Ended>, Serving) {
     let (teller, ended) = mpsc::channel();
-    let each = move |connection: Connection<'_>| {
+    let each = move |connection: Connection| {
         let number = connection.number();
-        let _ = teller.send((number, connection.join(toward(to))));
+        let teller = teller.clone();
+        connection
+            .on_end(move |sent, received| {
+                let _ = teller.send((number, (sent, received)));
+            })
+            .join(toward(to));
     };
     let socket = UdpSocket::bind((address, 0)).unwrap();
     let address = socket.local_addr().unwrap();
@@ -43,7 +48,11 @@ fn serve(
 
 /// A socket of the loopback that is connected to this address.
 fn toward(address: SocketAddr) -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let bind_addr = match address {
+        SocketAddr::V4(_) => "127.0.0.1:0",
+        SocketAddr::V6(_) => "[::1]:0",
+    };
+    let socket = UdpSocket::bind(bind_addr).unwrap();
     socket.connect(address).unwrap();
     socket.set_read_timeout(Some(PATIENCE)).unwrap();
     socket
@@ -142,6 +151,50 @@ fn each_sender_gets_its_own_answers_from_the_address_it_wrote_to() {
     assert_eq!(total, carried);
 }
 
+/// On IPv6 (`[::]`), answers leave from the local address the sender wrote
+/// to, and the decision function can inspect `to()` and `first()` to accept
+/// or reject a sender.
+#[test]
+fn ipv6_socket_exposes_local_address_and_first_datagram_for_routing() {
+    let shout = Shout::at("[::1]:0");
+    let socket = UdpSocket::bind("[::]:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let to = shout.address;
+    let _serving = udp::serve(socket, 64, NEVER_QUIET, move |connection| {
+        let _ = seen_tx.send((connection.to(), connection.first().to_vec()));
+        if connection.first().starts_with(b"allow:") {
+            connection.join(toward(to));
+        }
+    })
+    .unwrap();
+
+    let target = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+
+    // Rejected sender: gets no answer, and its metadata was still exposed.
+    let rejected = toward(target);
+    rejected.send(b"deny:hi").unwrap();
+    assert_eq!(
+        seen_rx.recv_timeout(PATIENCE),
+        Ok((Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), b"deny:hi".to_vec()))
+    );
+    rejected
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    assert!(rejected.recv(&mut [0u8; 16]).is_err());
+
+    // Accepted sender: routed and answered from [::1].
+    let allowed = toward(target);
+    assert_eq!(ask(&allowed, b"allow:ping"), b"ALLOW:PING");
+    assert_eq!(
+        seen_rx.recv_timeout(PATIENCE),
+        Ok((
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            b"allow:ping".to_vec()
+        ))
+    );
+}
+
 /// A connection lasts for as long as its sender writes, however long that
 /// is, and ends once neither side has sent anything for the quiet time. The
 /// sender's next datagram then starts another.
@@ -191,8 +244,8 @@ fn serves_no_more_connections_at_once_than_it_may() {
     assert_eq!(shout.sources().len(), 3);
 }
 
-/// What a sender writes while the caller's function has not joined its
-/// connection yet is kept, and goes on in the order it came.
+/// What a sender writes before and across `join` goes on in exact arrival
+/// order, with later datagrams never overtaking buffered ones.
 #[test]
 fn what_a_sender_writes_before_it_is_joined_is_kept_in_order() {
     let shout = Shout::at("127.0.0.1:0");
@@ -200,22 +253,44 @@ fn what_a_sender_writes_before_it_is_joined_is_kept_in_order() {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let served = socket.local_addr().unwrap();
     let _serving = udp::serve(socket, 64, NEVER_QUIET, move |connection| {
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(60));
         connection.join(toward(to));
     })
     .unwrap();
 
     let sender = toward(served);
-    let words: [&[u8]; 4] = [b"one", b"two", b"three", b"four"];
-    for word in words {
+    let words: Vec<Vec<u8>> = (0..40)
+        .map(|i| format!("msg-{i:02}").into_bytes())
+        .collect();
+    for (i, word) in words.iter().enumerate() {
         sender.send(word).unwrap();
+        if i == 20 {
+            // Overlap sends right across the 60 ms join boundary.
+            thread::sleep(Duration::from_millis(60));
+        }
     }
-    let mut answer = [0u8; 16];
-    for word in words {
+    let mut answer = [0u8; 32];
+    for word in &words {
         let length = sender.recv(&mut answer).unwrap();
         assert_eq!(&answer[..length], word.to_ascii_uppercase());
     }
     assert_eq!(shout.heard(), words);
+}
+
+/// A quiet time of zero flushes kept datagrams and ends immediately.
+#[test]
+fn zero_quiet_time_flushes_kept_datagrams_and_ends() {
+    let shout = Shout::at("127.0.0.1:0");
+    let (served, ended, _serving) = serve("127.0.0.1", 64, Duration::ZERO, shout.address);
+    let sender = toward(served);
+    sender.send(b"once").unwrap();
+    assert_eq!(ended.recv_timeout(PATIENCE), Ok((1, (4, 0))));
+    // Destination received the kept datagram even though the session ended at once.
+    let deadline = Instant::now() + PATIENCE;
+    while shout.heard().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(shout.heard(), vec![b"once".to_vec()]);
 }
 
 /// When nobody listens at the destination, the network says so. That ends
@@ -245,7 +320,7 @@ fn an_error_of_the_network_does_not_end_a_connection() {
 }
 
 /// Dropping it ends every connection and closes the socket, and returns
-/// once the function of each connection has returned.
+/// once every function and completion callback has returned.
 #[test]
 fn dropping_it_ends_every_connection_and_closes_the_socket() {
     let shout = Shout::at("127.0.0.1:0");

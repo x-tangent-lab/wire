@@ -8,27 +8,28 @@ It carries a stream, over TCP or over a Unix socket, and the datagrams of UDP, w
 
 **For all**
 
-- Serve a socket it is given, in whatever network that socket lives, on threads of its own.
-- Give each new connection to a function of the caller, on a thread of that connection. The function decides: it joins the connection to another one, which it opens, or it returns, which ends the connection.
-- Say how many bytes a joined connection carried each way, once it has ended.
+- Serve a socket it is given, in whatever network that socket lives, on a single `epoll` loop per served socket and cached worker threads for callers' decision functions.
+- Give each new connection to a function of the caller, on a worker thread. The function decides: it joins the connection to another one, which it opens — handing both off immediately to the `epoll` loop — or it returns, which ends the connection.
+- Report how many bytes a joined connection carried each way, once it has ended, via a completion callback.
 - Serve no more connections at the same time than the caller allows.
-- Stop when the caller drops it: the socket closes, every connection ends, and the drop returns once the function of each connection has returned.
+- Stop when the caller drops it: the socket closes, every connection ends, and the drop returns once every decision function and every completion callback has returned.
 
 **A stream** (`tcp`, `unix`)
 
-- A connection is one that the listening socket accepts, which is of TCP or a Unix socket. The function can read what it asks for and answer it before it joins it.
+- A connection is one that the listening socket accepts, which is of TCP or a Unix socket. The function can read what it asks for and answer it before it joins it, and can attach already-read bytes with `prepend` so they go to the destination first.
 - It is joined to a connection of either kind: one that came over TCP to a Unix socket, or the other way round.
-- Joined, what each side sends is copied to the other as it comes, until both have finished sending or one of them breaks. A side that has finished sending still gets its answer.
+- Joined, bytes flow both ways on the `epoll` loop using Linux `splice(2)` when available (zero userspace copies on the normal path), until both sides have finished sending or one breaks. A side that has finished sending still gets its answer.
 - With a quiet time, it also ends once neither side has sent anything for that long, so that a connection whose other end is gone without a word does not stay for ever. Without one, it may be quiet for as long as it likes.
 - A client that comes while as many connections are open as allowed waits.
 
 **UDP** (`udp`)
 
 - UDP has no connections, so one is made of all the datagrams that one sender writes to one address of the socket. It starts with the first of them.
-- Joined, each datagram of the sender goes on through a socket of the connection's own, and each datagram that comes back goes to the sender. It leaves from the address the sender wrote to, also when the socket listens on every address of the machine, so that the sender takes it for its answer.
+- The decision function can inspect the sender's address (`from`), the local address the datagram arrived on (`to`), and the bytes of the first datagram (`first`).
+- Joined, each datagram of the sender goes on through a socket of the connection's own, and each datagram that comes back goes to the sender on the `epoll` loop. It leaves from the address the sender wrote to, also when the socket listens on every address of the machine, so that the sender takes it for its answer.
 - It ends when neither side has sent anything for the time the caller chooses. The sender's next datagram starts another.
-- What the sender writes before its connection is joined is kept, up to 64 datagrams, and goes on in order.
-- What the network says of an earlier datagram, such as nobody listening at the destination, ends nothing.
+- What the sender writes before its connection is joined is kept, up to 64 datagrams, and goes on first in arrival order.
+- What the network says of an earlier datagram, such as nobody listening at the destination or an unreachable host/network, ends nothing.
 - UDP allows a datagram to be lost, and these are: the ones of a sender that comes while as many connections are open as allowed, and the ones that cannot be sent on at once.
 
 ## What it does not do
@@ -36,7 +37,7 @@ It carries a stream, over TCP or over a Unix socket, and the datagrams of UDP, w
 - Open the other connection, or decide where it leads. The caller's function does.
 - Read or change what a connection carries.
 - Carry what is none of these, such as the datagrams of a Unix socket.
-- Make or remove the file of a Unix socket. The caller listens there, and gives the socket.
+- Make or remove the file of a Unix socket in the library. The caller listens there, and gives the socket.
 
 ## What it must not know
 
@@ -44,7 +45,7 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and a command that does the plain case from a description. `wire serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It listens at each address that the description names, and carries each connection to the address that the description names for it, until it is killed.
+The crate is a library, and a command that does the plain case from a description. `wire serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It listens at each address that the description names, and carries each connection to the address that the description names for it, until interrupted (`SIGINT`) or terminated (`SIGTERM`).
 
 ```text
 wire serve forward.toml
@@ -54,14 +55,14 @@ wire serve forwards.db.listen=127.0.0.1:5432 forwards.db.to=db.example.com:5432
 
 **The description** holds a table `[forwards.<name>]` for each address to listen on, under a name that a later file or operation changes it by:
 
-- `listen`: where to listen. It is an address, where the system chooses a free port when it is 0, or the path of a Unix socket, which starts with `/` or with `.`. A path that does not start at the root starts where it is written: at the folder of the file that gives it, or where the command is typed when an operation gives it. A socket that an earlier command left at the path is replaced, and anything else that is there is an error.
-- `to`: where each connection is carried to: an address or a name, a colon and a port, such as `"192.0.2.7:5432"` or `"db.example.com:5432"`, or the path of a Unix socket, such as `"/run/app.sock"`. A name is looked up for each connection, so that it is followed when it changes, and each of its addresses is tried.
+- `listen`: where to listen. It is an address, where the system chooses a free port when it is 0, or the path of a Unix socket, which starts with `/` or with `.`. A path that does not start at the root starts where it is written: at the folder of the file that gives it, or where the command is typed when an operation gives it. A stale socket that an earlier killed command left at the path is replaced, and anything else that is there is an error. On clean `SIGINT`/`SIGTERM`, the command removes the Unix sockets it created.
+- `to`: where each connection is carried to: an address (IPv4 or bracketed IPv6) or a name, a colon and a port, such as `"192.0.2.7:5432"`, `"[::1]:5432"` or `"db.example.com:5432"`, or the path of a Unix socket, such as `"/run/app.sock"`. A name is looked up for each connection, so that it is followed when it changes, and each of its addresses is tried.
 - `protocol`: `"tcp"` or `"udp"`, for an address. Without this key it is `"tcp"`. A Unix socket carries a stream, so it goes with no `"udp"`.
 - `max_connections`: how many connections are carried at the same time. Without this key it is 1024.
 - `connect_limit`, for TCP: how long the other address may take to accept a connection. Without this key it is `"10s"`.
 - `idle`: how long a connection may be quiet before it ends. For UDP, which has no other end to a connection, it is `"2m"` without this key: the shortest that the rules for address translators allow (RFC 4787). For TCP, a connection may be quiet for as long as it likes without this key.
 
-A key that is none of these, or that is for the other protocol, is an error. So is an address that cannot be listened on. Nothing is served then, of any forward.
+A key that is none of these, or that is for the other protocol, is an error. So is an address that cannot be listened on. Nothing is served or created on disk then, of any forward.
 
 **The command**
 
@@ -76,19 +77,19 @@ A key that is none of these, or that is for the other protocol, is an error. So 
   127.0.0.1:8080 2 unreachable: Connection refused (os error 111)
   ```
 
-- Ends every connection when it is killed.
+- On `SIGINT` or `SIGTERM`, closes every listener, ends every active connection, prints their final byte counts, removes Unix socket files it created, and exits with 0.
 - Ends with 1 when it cannot serve what it is given.
 
 **What a description cannot say**, and only the library does:
 
-- Decide for each connection with a function of the caller: read what it asks for, answer it, join it to a destination of its own, or end it.
+- Decide for each connection with a function of the caller: read what it asks for, inspect the first UDP datagram or local IP, answer it, prepend already-read bytes, join it to a destination of its own, or end it.
 - Serve a socket that exists already, such as one that listens in another network.
 
 **In a build**, the command comes with the feature `command`, which is on by default. Without it, the crate is the library and depends on `libc` and `rustix` alone.
 
 ## Requirements
 
-Linux. The part for UDP asks the system which of its addresses a datagram was sent to, in the way Linux has for that.
+Linux. The `epoll` loop, zero-copy `splice(2)`, `eventfd`, `signalfd`, and UDP local-address tracking (`IP_PKTINFO` / `IPV6_RECVPKTINFO`) use Linux interfaces.
 
 ## Examples
 
@@ -277,7 +278,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 ### Decide for each connection
 
-Only the library does this: a function of the caller decides. The example is for TCP, and UDP has the same.
+Only the library does this: a function of the caller decides. The example is for TCP, and UDP has the same (inspecting `from()`, `to()`, and `first()`).
 
 <details>
 <summary>With the library</summary>
@@ -299,39 +300,44 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    // A client says a word of six letters first. The one who knows the
-    // word is joined to the server, and what it carried is told. The others
-    // are closed.
+    // A client starts with a six-byte header. Connections carrying `hello:`
+    // are joined with that prefix passed through untouched, and what they
+    // carried is reported via `on_end`. All others are closed.
     let (teller, carried) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?;
     let _serving = wire::tcp::serve(listener, 16, None, move |connection| {
-        // The word and no more: what follows it is for the server.
-        let mut word = [0u8; 6];
+        let mut prefix = [0u8; 6];
         let mut client = connection.client();
-        if client.read_exact(&mut word).is_ok() && &word == b"please" {
+        if client.read_exact(&mut prefix).is_ok() && &prefix == b"hello:" {
             if let Ok(server) = TcpStream::connect(served) {
                 let number = connection.number();
-                let _ = teller.send((number, connection.join(server)));
+                let teller = teller.clone();
+                connection
+                    .prepend(prefix)
+                    .on_end(move |sent, received| {
+                        let _ = teller.send((number, (sent, received)));
+                    })
+                    .join(server);
             }
         }
     })?;
 
-    // The first client does not know the word.
+    // The first client does not send the expected prefix.
     let mut client = TcpStream::connect(port)?;
     client.write_all(b"sesame")?;
     let mut answer = String::new();
     client.read_to_string(&mut answer)?;
     assert_eq!(answer, "");
 
-    // The second one does, and then talks to the server.
+    // The second one does; the prefix and what follows both reach the server.
     let mut client = TcpStream::connect(port)?;
-    client.write_all(b"pleaseping")?;
+    client.write_all(b"hello:ping")?;
     client.shutdown(Shutdown::Write)?;
     client.read_to_string(&mut answer)?;
-    assert_eq!(answer, "ping");
-    // Connection 2 carried four bytes each way.
-    assert_eq!(carried.recv()?, (2, (4, 4)));
+    assert_eq!(answer, "hello:ping");
+    // Connection 2 carried ten bytes each way.
+    assert_eq!(carried.recv()?, (2, (10, 10)));
     Ok(())
 }
 ```

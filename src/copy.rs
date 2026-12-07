@@ -1,122 +1,297 @@
-//! Copies bytes both ways between two connections, until both have finished
-//! sending, one of them breaks, or neither has sent anything for too long.
+//! Non-blocking stream transfer engine for an `epoll` loop.
+//!
+//! Uses a single reusable non-blocking pipe per loop to `splice(2)` bytes
+//! between joined sockets with zero userspace copies on the normal path. On
+//! backpressure, only the unwritten remainder spills into a per-direction
+//! pending buffer (the same buffer used for caller-supplied prefix bytes).
+//! Falls back transparently to `read`/`write` through one shared scratch
+//! buffer if the kernel rejects `splice`.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::Shutdown;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::os::fd::OwnedFd;
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
+use rustix::pipe::{PipeFlags, SpliceFlags, pipe_with, splice};
 
 use crate::stream::carried::Carried;
 
-/// Copies what each connection sends to the other, until both have finished
-/// sending or one of them breaks. With `idle`, it also ends once neither
-/// has sent anything for that long. Returns how many bytes went from
-/// `client` to `destination`, and how many came back.
-pub(crate) fn both_ways(
-    client: &impl Carried,
-    destination: &impl Carried,
-    idle: Option<Duration>,
-) -> (u64, u64) {
-    // A side that takes nothing for the quiet time is quiet too.
-    client.join(idle);
-    destination.join(idle);
-    let quiet = Quiet {
-        limit: idle,
-        started: Instant::now(),
-        last: AtomicU64::new(0),
-    };
-    let quiet = &quiet;
-    thread::scope(|scope| {
-        let back =
-            thread::Builder::new().spawn_scoped(scope, || one_way(destination, client, quiet));
-        match back {
-            Ok(back) => {
-                let sent = one_way(client, destination, quiet);
-                (sent, back.join().unwrap_or(0))
-            }
-            // Without a second thread, nothing can be carried.
-            Err(_) => (0, 0),
-        }
-    })
+/// Size of one splice/copy chunk, matching Linux's default 64 KiB pipe.
+const CHUNK: usize = 64 * 1024;
+
+/// Maximum bytes moved per `epoll` event for one direction before yielding
+/// to other ready connections on the same loop.
+const BUDGET: usize = 4 * CHUNK;
+
+/// Flags for non-blocking, zero-copy `splice(2)` calls.
+const SPLICE_FLAGS: SpliceFlags = SpliceFlags::NONBLOCK.union(SpliceFlags::MOVE);
+
+/// Outcome of one non-blocking transfer or flush step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Connection remains open; `written` says whether bytes reached `to`.
+    Open { written: bool },
+    /// This direction saw EOF and shut down `to` for writing.
+    Eof { written: bool },
+    /// A socket failed; both sides of the connection must end.
+    Broken,
 }
 
-/// How long a joined connection has been quiet, both ways together.
-struct Quiet {
-    /// How long it may be. `None` lets it be quiet for ever.
-    limit: Option<Duration>,
-    /// When it was joined, which the time of its bytes is counted from.
-    started: Instant,
-    /// When bytes last went either way, in milliseconds since it was joined.
-    last: AtomicU64,
+/// Reusable pipe and scratch buffer owned by one `epoll` loop.
+pub(crate) struct Pump {
+    pipe_read: OwnedFd,
+    pipe_write: OwnedFd,
+    scratch: Vec<u8>,
 }
 
-impl Quiet {
-    /// Notes that bytes went one way or the other.
-    fn touch(&self) {
-        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last.store(now, Ordering::Relaxed);
+impl Pump {
+    pub(crate) fn new() -> io::Result<Pump> {
+        let (pipe_read, pipe_write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+        Ok(Pump {
+            pipe_read,
+            pipe_write,
+            scratch: vec![0u8; CHUNK],
+        })
     }
 
-    /// Waits until `from` has something to read, or has ended. Returns
-    /// whether it has: it has not when the connection has been quiet for
-    /// too long, whatever the other way carried meanwhile.
-    fn awaits(&self, from: &impl Carried) -> bool {
-        let Some(limit) = self.limit else {
-            // The read that follows waits by itself.
-            return true;
-        };
-        loop {
-            let last = Duration::from_millis(self.last.load(Ordering::Relaxed));
-            let quiet = self.started.elapsed().saturating_sub(last);
-            let Some(left) = limit.checked_sub(quiet).filter(|left| !left.is_zero()) else {
-                return false;
-            };
-            let left = Timespec {
-                tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
-                tv_nsec: left.subsec_nanos().into(),
-            };
-            match poll(&mut [PollFd::new(from, PollFlags::IN)], Some(&left)) {
-                // The other way may have carried something meanwhile.
-                Ok(0) | Err(Errno::INTR) => {}
-                // Something to read, an end or an error, which reading
-                // tells apart.
-                Ok(_) | Err(_) => return true,
-            }
-        }
-    }
-}
-
-/// Copies what `from` sends to `to`, and returns how many bytes that was.
-fn one_way(from: &impl Carried, to: &impl Carried, quiet: &Quiet) -> u64 {
-    let mut buffer = [0u8; 64 * 1024];
-    let mut copied = 0;
-    while quiet.awaits(from) {
-        match from.take(&mut buffer) {
-            Ok(0) => {
-                // `from` has finished sending, and may still be waiting for
-                // an answer: only this direction ends.
-                to.end(Shutdown::Write);
-                return copied;
-            }
-            Ok(count) => {
-                let arrived = buffer.get(..count).unwrap_or_default();
-                if to.give(arrived).is_err() {
-                    break;
+    /// Flushes any pending bytes in `half` to `to` without blocking.
+    pub(crate) fn flush(half: &mut Half, to: &dyn Carried) -> Step {
+        let mut written = false;
+        while half.offset < half.pending.len() {
+            match to.write_once(&half.pending[half.offset..]) {
+                Ok(0) => return Step::Broken,
+                Ok(n) => {
+                    half.offset += n;
+                    half.bytes += n as u64;
+                    written = true;
                 }
-                copied += count as u64;
-                quiet.touch();
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    return Step::Open { written };
+                }
+                Err(_) => return Step::Broken,
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => break,
+        }
+        half.clear_pending();
+        Step::Open { written }
+    }
+
+    /// Moves ready bytes from `from` to `to` without blocking.
+    ///
+    /// Caller must ensure `half.has_pending()` is false and `!half.eof`.
+    pub(crate) fn transfer(
+        &mut self,
+        half: &mut Half,
+        from: &dyn Carried,
+        to: &dyn Carried,
+    ) -> Step {
+        let mut written = false;
+        let mut moved = 0usize;
+        while moved < BUDGET {
+            if !half.no_splice {
+                match splice(
+                    from.as_fd(),
+                    None,
+                    &self.pipe_write,
+                    None,
+                    CHUNK,
+                    SPLICE_FLAGS,
+                ) {
+                    Ok(0) => {
+                        to.end(Shutdown::Write);
+                        half.eof = true;
+                        return Step::Eof { written };
+                    }
+                    Ok(in_pipe) => match self.drain_pipe_to(half, to, in_pipe, &mut moved) {
+                        PipeDrain::Done => {
+                            written = true;
+                            continue;
+                        }
+                        PipeDrain::Backpressured { sent_any } => {
+                            return Step::Open {
+                                written: written || sent_any,
+                            };
+                        }
+                        PipeDrain::Fallback { sent_any } => {
+                            written |= sent_any;
+                            if half.has_pending() {
+                                return Step::Open { written };
+                            }
+                            continue;
+                        }
+                        PipeDrain::Broken => return Step::Broken,
+                    },
+                    Err(Errno::INTR) => continue,
+                    Err(Errno::AGAIN) => return Step::Open { written },
+                    Err(Errno::INVAL | Errno::OPNOTSUPP) => {
+                        half.no_splice = true;
+                    }
+                    Err(_) => return Step::Broken,
+                }
+            }
+            // Fallback: read into the shared scratch buffer, write to `to`.
+            match from.read_once(&mut self.scratch) {
+                Ok(0) => {
+                    to.end(Shutdown::Write);
+                    half.eof = true;
+                    return Step::Eof { written };
+                }
+                Ok(n) => {
+                    let mut pos = 0;
+                    while pos < n {
+                        match to.write_once(&self.scratch[pos..n]) {
+                            Ok(0) => return Step::Broken,
+                            Ok(sent) => {
+                                pos += sent;
+                                half.bytes += sent as u64;
+                                moved += sent;
+                                written = true;
+                            }
+                            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                                half.pending = self.scratch[pos..n].to_vec();
+                                half.offset = 0;
+                                return Step::Open { written };
+                            }
+                            Err(_) => return Step::Broken,
+                        }
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    return Step::Open { written };
+                }
+                Err(_) => return Step::Broken,
+            }
+        }
+        Step::Open { written }
+    }
+
+    /// Moves `in_pipe` bytes currently sitting in `self.pipe` into `to`.
+    /// Always leaves the shared pipe completely empty on return.
+    fn drain_pipe_to(
+        &mut self,
+        half: &mut Half,
+        to: &dyn Carried,
+        mut in_pipe: usize,
+        moved: &mut usize,
+    ) -> PipeDrain {
+        let mut sent_any = false;
+        while in_pipe > 0 {
+            match splice(
+                &self.pipe_read,
+                None,
+                to.as_fd(),
+                None,
+                in_pipe,
+                SPLICE_FLAGS,
+            ) {
+                Ok(0) => {
+                    self.discard_pipe(in_pipe);
+                    return PipeDrain::Broken;
+                }
+                Ok(sent) => {
+                    in_pipe -= sent;
+                    half.bytes += sent as u64;
+                    *moved += sent;
+                    sent_any = true;
+                }
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => {
+                    if !self.spill_pipe(half, in_pipe) {
+                        return PipeDrain::Broken;
+                    }
+                    return PipeDrain::Backpressured { sent_any };
+                }
+                Err(Errno::INVAL | Errno::OPNOTSUPP) => {
+                    half.no_splice = true;
+                    if !self.spill_pipe(half, in_pipe) {
+                        return PipeDrain::Broken;
+                    }
+                    return match Pump::flush(half, to) {
+                        Step::Open { written } => PipeDrain::Fallback {
+                            sent_any: sent_any || written,
+                        },
+                        Step::Eof { .. } | Step::Broken => PipeDrain::Broken,
+                    };
+                }
+                Err(_) => {
+                    self.discard_pipe(in_pipe);
+                    return PipeDrain::Broken;
+                }
+            }
+        }
+        PipeDrain::Done
+    }
+
+    /// Drains `remaining` bytes from the shared pipe into `half.pending`.
+    fn spill_pipe(&mut self, half: &mut Half, mut remaining: usize) -> bool {
+        let mut spilled = Vec::with_capacity(remaining);
+        while remaining > 0 {
+            let want = remaining.min(self.scratch.len());
+            match rustix::io::read(&self.pipe_read, &mut self.scratch[..want]) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    spilled.extend_from_slice(&self.scratch[..n]);
+                    remaining -= n;
+                }
+                Err(Errno::INTR) => {}
+                Err(_) => return false,
+            }
+        }
+        half.pending = spilled;
+        half.offset = 0;
+        true
+    }
+
+    /// Empties `remaining` bytes from the shared pipe after a write failure.
+    fn discard_pipe(&mut self, mut remaining: usize) {
+        while remaining > 0 {
+            let want = remaining.min(self.scratch.len());
+            match rustix::io::read(&self.pipe_read, &mut self.scratch[..want]) {
+                Ok(0) => return,
+                Ok(n) => remaining -= n,
+                Err(Errno::INTR) => {}
+                Err(_) => return,
+            }
         }
     }
-    // One of the two has broken, or both have been quiet for too long, so
-    // the other direction ends too.
-    from.end(Shutdown::Both);
-    to.end(Shutdown::Both);
-    copied
+}
+
+enum PipeDrain {
+    Done,
+    Backpressured { sent_any: bool },
+    Fallback { sent_any: bool },
+    Broken,
+}
+
+/// Transfer state for one direction of a joined stream.
+#[derive(Debug, Default)]
+pub(crate) struct Half {
+    pending: Vec<u8>,
+    offset: usize,
+    pub(crate) eof: bool,
+    pub(crate) bytes: u64,
+    no_splice: bool,
+}
+
+impl Half {
+    pub(crate) fn with_prefix(prefix: Vec<u8>) -> Half {
+        Half {
+            pending: prefix,
+            offset: 0,
+            eof: false,
+            bytes: 0,
+            no_splice: false,
+        }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.offset < self.pending.len()
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = Vec::new();
+        self.offset = 0;
+    }
 }

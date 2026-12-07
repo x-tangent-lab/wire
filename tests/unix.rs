@@ -33,9 +33,9 @@ fn shout(mut connection: impl Read + Write) {
     connection.write_all(answer.as_bytes()).unwrap();
 }
 
-/// Sends `ping`, finishes sending, and returns all that comes back.
-fn ping(mut client: impl Read + Write, finish: impl FnOnce()) -> String {
-    client.write_all(b"ping").unwrap();
+/// Sends `payload`, finishes sending, and returns all that comes back.
+fn exchange(mut client: impl Read + Write, payload: &str, finish: impl FnOnce()) -> String {
+    client.write_all(payload.as_bytes()).unwrap();
     finish();
     let mut answer = String::new();
     client.read_to_string(&mut answer).unwrap();
@@ -49,6 +49,8 @@ fn ping(mut client: impl Read + Write, finish: impl FnOnce()) -> String {
 #[test]
 fn a_stream_is_carried_between_the_two_kinds_of_socket() {
     let folder = folder("kinds");
+    let big = "ping".repeat(40_000);
+    let big_expected = big.to_uppercase() + "!";
 
     // From a Unix socket to a server of TCP.
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -58,13 +60,21 @@ fn a_stream_is_carried_between_the_two_kinds_of_socket() {
     let (teller, carried) = mpsc::channel();
     let listener = UnixListener::bind(&from).unwrap();
     let _serving = unix::serve(listener, 64, None, move |connection| {
-        let _ = teller.send(connection.join(TcpStream::connect(to).unwrap()));
+        let teller = teller.clone();
+        connection
+            .on_end(move |sent, received| {
+                let _ = teller.send((sent, received));
+            })
+            .join(TcpStream::connect(to).unwrap());
     })
     .unwrap();
     let client = UnixStream::connect(&from).unwrap();
     let finish = || client.shutdown(Shutdown::Write).unwrap();
-    assert_eq!(ping(&client, finish), "PING!");
-    assert_eq!(carried.recv_timeout(PATIENCE), Ok((4, 5)));
+    assert_eq!(exchange(&client, &big, finish), big_expected);
+    assert_eq!(
+        carried.recv_timeout(PATIENCE),
+        Ok((big.len() as u64, big_expected.len() as u64))
+    );
 
     // From TCP to a server on a Unix socket.
     let to = folder.join("out.sock");
@@ -74,13 +84,21 @@ fn a_stream_is_carried_between_the_two_kinds_of_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let from = listener.local_addr().unwrap();
     let _serving = tcp::serve(listener, 64, None, move |connection| {
-        let _ = teller.send(connection.join(UnixStream::connect(&to).unwrap()));
+        let teller = teller.clone();
+        connection
+            .on_end(move |sent, received| {
+                let _ = teller.send((sent, received));
+            })
+            .join(UnixStream::connect(&to).unwrap());
     })
     .unwrap();
     let client = TcpStream::connect(from).unwrap();
     let finish = || client.shutdown(Shutdown::Write).unwrap();
-    assert_eq!(ping(&client, finish), "PING!");
-    assert_eq!(carried.recv_timeout(PATIENCE), Ok((4, 5)));
+    assert_eq!(exchange(&client, &big, finish), big_expected);
+    assert_eq!(
+        carried.recv_timeout(PATIENCE),
+        Ok((big.len() as u64, big_expected.len() as u64))
+    );
 }
 
 /// Stopping the serving of a Unix socket ends its connections, and nothing
@@ -97,8 +115,8 @@ fn stopping_ends_the_connections_of_a_unix_socket() {
     let listener = UnixListener::bind(&from).unwrap();
     let serving = unix::serve(listener, 64, None, move |connection| {
         let reached = TcpStream::connect(to).unwrap();
-        let _ = teller.send(());
         connection.join(reached);
+        let _ = teller.send(());
     })
     .unwrap();
 

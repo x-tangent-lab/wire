@@ -8,11 +8,11 @@ use std::time::Duration;
 use crate::{Serving, stream};
 
 /// A connection that the listening socket accepted, which the caller's
-/// function decides what to do with. It is closed when the function returns.
-pub type Connection<'a> = stream::Connection<'a, TcpStream>;
+/// function decides what to do with.
+pub type Connection = stream::Connection<TcpStream>;
 
-/// Serves `listener` on threads of its own: gives each connection it
-/// accepts to `each`, on a thread of that connection.
+/// Serves `listener` on an `epoll` loop: gives each connection it accepts
+/// to `each`, on a cached worker thread.
 ///
 /// The listening socket may be in any network. No more than
 /// `max_connections` are served at the same time: a client that comes while
@@ -26,7 +26,7 @@ pub fn serve(
     listener: TcpListener,
     max_connections: usize,
     idle: Option<Duration>,
-    each: impl Fn(Connection<'_>) + Send + Sync + 'static,
+    each: impl Fn(Connection) + Send + Sync + 'static,
 ) -> io::Result<Serving> {
     stream::serve(listener, max_connections, idle, each)
 }
