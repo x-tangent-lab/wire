@@ -27,7 +27,7 @@ It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the
 
 - UDP has no connections, so one is made of all the datagrams that one sender writes to one address of the socket. It starts with the first of them, received in batches via `recvmmsg(2)`.
 - The decision function can inspect the sender's address (`from`), the local address the datagram arrived on (`to`), and the bytes of the first datagram (`first`).
-- Joined, each datagram of the sender goes on through a socket of the connection's own, and each datagram that comes back goes to the sender on the `epoll` loop, leaving from the address the sender wrote to (`IP_PKTINFO` / `IPV6_RECVPKTINFO`).
+- Joined, each datagram of the sender goes on through a socket of the connection's own, and answers from destination sockets are batched via `recvmmsg(2)` and sent back to senders via `sendmmsg(2)` on the `epoll` loop, leaving from the address the sender wrote to (`IP_PKTINFO` / `IPV6_RECVPKTINFO`).
 - What the sender writes before its connection is joined is kept, up to 64 datagrams, and goes on first in arrival order.
 - Asynchronous ICMP errors (`ConnectionRefused`, `HostUnreachable`, `NetworkUnreachable`, `EMSGSIZE`) end nothing.
 - UDP allows a datagram to be lost, and these are: the ones of a sender that comes while as many connections are open as allowed, those that would exceed `max_bytes`, and the ones that cannot be sent on at once.
@@ -45,7 +45,7 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and a command that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI overrides, powered by `clic` 1.0. It listens at each address that the configuration names, and carries each connection to the address named for it, until interrupted (`SIGINT`) or terminated (`SIGTERM`).
+The crate is a library, and a command that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI overrides, powered by `clic` 1.1. It listens at each address that the configuration names, and carries each connection to the address named for it, until interrupted (`SIGINT`) or terminated (`SIGTERM`).
 
 ```text
 wire -c forward.toml
@@ -65,7 +65,7 @@ wire -c forward.toml --unset forwards.web --print-config
 
 **Live reload (`SIGHUP`) & control socket (`--control`)**
 
-- **`SIGHUP` reloads `-c`/`--config` files only:** when started with one or more config files, `SIGHUP` re-parses them (with the original startup environment and CLI overrides), hot-swaps target/limit changes in place with zero listener downtime, adds new forwards, drops removed config forwards, and leaves control-added forwards untouched. Invalid configs or bind errors are logged to `stderr` while keeping all running forwards alive. If no config file was given at startup, `SIGHUP` prints `SIGHUP ignored: no config file was given` and changes nothing.
+- **`SIGHUP` reloads `-c`/`--config` files only:** when started with one or more config files, `SIGHUP` re-parses them (with the original startup environment and CLI overrides), hot-swaps target/limit changes and Unix socket `mode` permissions in place with zero listener downtime, adds new forwards, drops removed config forwards, and leaves control-added forwards untouched. Invalid configs or bind errors are logged to `stderr` while keeping all running forwards alive. If no config file was given at startup, `SIGHUP` prints `SIGHUP ignored: no config file was given` and changes nothing.
 - **`--control <path>` line protocol** (usable with `nc -U`, `socat`, or any Unix socket client):
   - `add <name> listen=<place> to=<target> [<key>=<value>...]` → `ok <name> <place>` or `err <reason>`
   - `drop <name> [drain=<duration>]` → `ok <name>` or `err <reason>`
@@ -85,6 +85,7 @@ wire -c forward.toml --unset forwards.web --print-config
 - `max_bytes`: optional cumulative byte cap across both directions per connection.
 - `keepalive`: optional TCP keepalive idle duration (enables `SO_KEEPALIVE` with 3 probes spaced at `keepalive / 3`, min 1s; TCP only).
 - `source`: optional local IP address to bind outbound TCP or UDP connections to.
+- `mode`: optional octal permission bits (`0000`–`0777`, e.g. `"0660"`) for a listening Unix socket.
 
 Everything is validated upfront before binding any socket; invalid configurations exit `1` (CLI usage errors exit `2`) without serving or leaving socket files on disk.
 
@@ -103,7 +104,7 @@ listening on 127.0.0.1:5353/udp
 
 ## Requirements
 
-Linux (`epoll`, `splice`, `eventfd`, `signalfd`, `recvmmsg`, `SO_REUSEPORT`, `AF_VSOCK`, `IP_PKTINFO`, `IPV6_RECVPKTINFO`).
+Linux (`epoll`, `splice`, `eventfd`, `signalfd`, `recvmmsg`, `sendmmsg`, `SO_REUSEPORT`, `AF_VSOCK`, `IP_PKTINFO`, `IPV6_RECVPKTINFO`).
 
 ## Examples
 
