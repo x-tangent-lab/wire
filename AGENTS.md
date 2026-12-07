@@ -26,7 +26,7 @@ These are the owner's rules. They come before any preference of yours.
 ## The owner stays in the loop
 
 - Do not add a feature or a solution the owner did not ask for. Propose it and wait.
-- The library is stable. Change nothing in it without the owner's yes: not to fix a bug, not to add a feature. Say what is wrong or missing and what the change would be, and wait.
+- Change nothing in the library without the owner's yes: not to fix a bug, not to add a feature. Say what is wrong or missing and what the change would be, and wait.
 - Before building, say what you will build and where its files go, so the owner can correct you. The owner must be able to understand how each thing works and where it lives.
 - Present an interface to the owner as bullet points of what it can do, not as code.
 
