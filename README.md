@@ -1,41 +1,41 @@
 # wire
 
-Serve a socket, and join each connection that comes to it to another one, for TCP, for Unix sockets and for UDP.
+Serve a socket, and join each connection that comes to it to another one, for TCP, Unix sockets, Linux `AF_VSOCK`, and UDP — or bridge any two already-open streams directly.
 
 ## Scope
 
-It carries a stream, over TCP or over a Unix socket, and the datagrams of UDP, with the same notions: a connection, a function of the caller that decides for each one, a limit on how many are carried at the same time, and a stop that ends them all.
+It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the datagrams of UDP, with the same notions: a connection, a function of the caller that decides for each one, a limit on how many are carried at the same time, per-connection transport controls, live counters, graceful draining, and a stop that ends them all.
 
 **For all**
 
 - Serve a socket it is given, in whatever network that socket lives, on a single `epoll` loop per served socket and cached worker threads for callers' decision functions.
 - Give each new connection to a function of the caller, on a worker thread. The function decides: it joins the connection to another one, which it opens — handing both off immediately to the `epoll` loop — or it returns, which ends the connection.
-- Report how many bytes a joined connection carried each way, once it has ended, via a completion callback.
-- Serve no more connections at the same time than the caller allows.
-- Stop when the caller drops it: the socket closes, every connection ends, and the drop returns once every decision function and every completion callback has returned.
+- Override quiet time (`idle`), set a hard lifetime ceiling (`max_duration`), or cap total cumulative bytes (`max_bytes`) per connection.
+- Report how many bytes a joined connection carried each way, once it has ended, via a completion callback (`on_end`), and query live atomic counters (`stats()`).
+- Serve no more connections at the same time than the caller allows, and scale across CPU cores via `SO_REUSEPORT` (`tcp::bind_reuseport`, `udp::bind_reuseport`).
+- Stop immediately on `Drop`, or gracefully drain with `drain(timeout)` (closing listeners / refusing new sessions while letting active connections finish up to `timeout`).
 
-**A stream** (`tcp`, `unix`)
+**Streams** (`tcp`, `unix`, `vsock`, `Bridge`)
 
-- A connection is one that the listening socket accepts, which is of TCP or a Unix socket. The function can read what it asks for and answer it before it joins it, and can attach already-read bytes with `prepend` so they go to the destination first.
-- It is joined to a connection of either kind: one that came over TCP to a Unix socket, or the other way round.
-- Joined, bytes flow both ways on the `epoll` loop using Linux `splice(2)` when available (zero userspace copies on the normal path), until both sides have finished sending or one breaks. A side that has finished sending still gets its answer.
-- With a quiet time, it also ends once neither side has sent anything for that long, so that a connection whose other end is gone without a word does not stay for ever. Without one, it may be quiet for as long as it likes.
+- A connection is one that the listening socket accepts, of TCP, Unix domain socket, or `AF_VSOCK`. The function can read what it asks for and answer it before joining, and attach already-read bytes with `prepend` so they go to the destination first (enabling protocol sniffers/routers without `wire` knowing any protocol).
+- Any stream kind can be joined to any other: TCP ↔ Unix, TCP ↔ vsock, Unix ↔ vsock, or same-kind.
+- A standalone `Bridge` wires any two already-open `Stream`s directly on its own `epoll` + `splice(2)` loop without owning a listener (for reverse tunnels, `socketpair`s, or custom accept loops).
+- Joined, bytes flow both ways on the `epoll` loop using Linux `splice(2)` through one reusable pipe per loop (zero userspace copies on the normal path), until both sides finish sending, one breaks, or a limit (`idle`, `max_duration`, `max_bytes`) elapses. Optional `tcp::Keepalive` detects silently dead TCP peers.
 - A client that comes while as many connections are open as allowed waits.
 
 **UDP** (`udp`)
 
-- UDP has no connections, so one is made of all the datagrams that one sender writes to one address of the socket. It starts with the first of them.
+- UDP has no connections, so one is made of all the datagrams that one sender writes to one address of the socket. It starts with the first of them, received in batches via `recvmmsg(2)`.
 - The decision function can inspect the sender's address (`from`), the local address the datagram arrived on (`to`), and the bytes of the first datagram (`first`).
-- Joined, each datagram of the sender goes on through a socket of the connection's own, and each datagram that comes back goes to the sender on the `epoll` loop. It leaves from the address the sender wrote to, also when the socket listens on every address of the machine, so that the sender takes it for its answer.
-- It ends when neither side has sent anything for the time the caller chooses. The sender's next datagram starts another.
+- Joined, each datagram of the sender goes on through a socket of the connection's own, and each datagram that comes back goes to the sender on the `epoll` loop, leaving from the address the sender wrote to (`IP_PKTINFO` / `IPV6_RECVPKTINFO`).
 - What the sender writes before its connection is joined is kept, up to 64 datagrams, and goes on first in arrival order.
-- What the network says of an earlier datagram, such as nobody listening at the destination or an unreachable host/network, ends nothing.
-- UDP allows a datagram to be lost, and these are: the ones of a sender that comes while as many connections are open as allowed, and the ones that cannot be sent on at once.
+- Asynchronous ICMP errors (`ConnectionRefused`, `HostUnreachable`, `NetworkUnreachable`, `EMSGSIZE`) end nothing.
+- UDP allows a datagram to be lost, and these are: the ones of a sender that comes while as many connections are open as allowed, those that would exceed `max_bytes`, and the ones that cannot be sent on at once.
 
 ## What it does not do
 
 - Open the other connection, or decide where it leads. The caller's function does.
-- Read or change what a connection carries.
+- Parse protocols, terminate TLS, or rewrite what a connection carries.
 - Carry what is none of these, such as the datagrams of a Unix socket.
 - Make or remove the file of a Unix socket in the library. The caller listens there, and gives the socket.
 
@@ -51,47 +51,49 @@ The crate is a library, and a command that does the plain case from configuratio
 wire -c forward.toml
 wire -c forward.toml --forwards.web.to=127.0.0.1:9000
 wire forwards.db.listen=127.0.0.1:5432 forwards.db.to=db.example.com:5432
+wire -c forward.toml --format json --drain 5s
 wire -c forward.toml --unset forwards.web --print-config
 ```
 
-**The description** holds a table `[forwards.<name>]` for each address to listen on, under a name that a later file or operation changes it by:
+**Global options**
 
-- `listen`: where to listen. It is an address, where the system chooses a free port when it is 0, or the path of a Unix socket, which starts with `/` or with `.`. A path that does not start at the root starts where it is written: at the folder of the file that gives it, or where the command is typed when an operation gives it. A stale socket that an earlier killed command left at the path is replaced, and anything else that is there is an error. On clean `SIGINT`/`SIGTERM`, the command removes the Unix sockets it created.
-- `to`: where each connection is carried to: an address (IPv4 or bracketed IPv6) or a name, a colon and a port, such as `"192.0.2.7:5432"`, `"[::1]:5432"` or `"db.example.com:5432"`, or the path of a Unix socket, such as `"/run/app.sock"`. A name is looked up for each connection, so that it is followed when it changes, and each of its addresses is tried.
-- `protocol`: `"tcp"` or `"udp"`, for an address. Without this key it is `"tcp"`. A Unix socket carries a stream, so it goes with no `"udp"`.
-- `max_connections`: how many connections are carried at the same time. Without this key it is 1024.
-- `connect_limit`, for TCP: how long the other address may take to accept a connection. Without this key it is `"10s"`.
-- `idle`: how long a connection may be quiet before it ends. For UDP, which has no other end to a connection, it is `"2m"` without this key: the shortest that the rules for address translators allow (RFC 4787). For TCP, a connection may be quiet for as long as it likes without this key.
+- `-q`, `--quiet`: suppress normal stdout event lines.
+- `--format text|json`: print human-readable lines (`text`, default) or NDJSON event objects (`json`).
+- `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and let active connections finish for up to `<duration>` before force-closing them.
+- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
 
-A key that is none of these, or that is for the other protocol, is an error. So is an address that cannot be listened on. Nothing is served or created on disk then, of any forward.
+**The description** holds a table `[forwards.<name>]` for each address to listen on:
 
-**The command**
+- `listen`: IP:port (port `0` chooses a free port), Unix socket path starting with `/` or `.` (relative to the config file or working directory), or `vsock://<cid>:<port>` (`any`, `local`, `host`, `hypervisor`, or numeric CID; port `0`/`any` chooses a free port). Stale Unix sockets from a `SIGKILL`ed run are replaced; on clean `SIGINT`/`SIGTERM`, Unix sockets created by the command are removed.
+- `to`: IPv4, bracketed IPv6 (`[::1]:5432`), or hostname with port (looked up per connection), Unix socket path, or `vsock://<cid>:<port>`.
+- `protocol`: `"tcp"` (default) or `"udp"`, for IP listeners.
+- `max_connections`: concurrent connection limit (default `1024`).
+- `workers`: independent `SO_REUSEPORT` `epoll` loops for a TCP or UDP listener (default `1`).
+- `connect_limit`: TCP/vsock connect timeout (default `"10s"`).
+- `idle`: quiet timeout (default `"2m"` for UDP per RFC 4787; none for streams).
+- `max_duration`: optional hard lifetime ceiling per connection.
+- `max_bytes`: optional cumulative byte cap across both directions per connection.
+- `keepalive`: optional TCP keepalive idle duration (enables `SO_KEEPALIVE` with 3 probes spaced at `keepalive / 3`, min 1s; TCP only).
+- `source`: optional local IP address to bind outbound TCP or UDP connections to.
 
-- Prints where each forward listens, in the order of their names, then one line when a connection is joined to the other address, and one when it ends, with the bytes it carried each way. Each line starts with the address that its forward listens on, which `/udp` follows for UDP, then the number of the connection, counted for each forward:
+Everything is validated upfront before binding any socket; invalid configurations exit `1` (CLI usage errors exit `2`) without serving or leaving socket files on disk.
 
-  ```text
-  listening on 127.0.0.1:8080
-  listening on 127.0.0.1:5353/udp
-  127.0.0.1:8080 1 joined
-  127.0.0.1:8080 1 ended sent 78 received 890
-  127.0.0.1:5353/udp 1 joined
-  127.0.0.1:8080 2 unreachable: Connection refused (os error 111)
-  ```
+**What it prints (`--format text`)**
 
-- Built-in flags from `clic`: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
-- On `SIGINT` or `SIGTERM`, closes every listener, ends every active connection, prints their final byte counts, removes Unix socket files it created, and exits with 0.
-- Ends with 1 on configuration, validation, or bind errors, and with 2 on CLI usage errors.
-
-**What a description cannot say**, and only the library does:
-
-- Decide for each connection with a function of the caller: read what it asks for, inspect the first UDP datagram or local IP, answer it, prepend already-read bytes, join it to a destination of its own, or end it.
-- Serve a socket that exists already, such as one that listens in another network.
+```text
+listening on 127.0.0.1:8080
+listening on 127.0.0.1:5353/udp
+127.0.0.1:8080 1 joined
+127.0.0.1:8080 1 ended sent 78 received 890
+127.0.0.1:5353/udp 1 joined
+127.0.0.1:8080 2 unreachable: Connection refused (os error 111)
+```
 
 **In a build**, the command comes with the feature `command`, which is on by default (depending on `clic` and `humantime`, with no `serde`). Without it, the crate is the library and depends on `libc` and `rustix` alone.
 
 ## Requirements
 
-Linux. The `epoll` loop, zero-copy `splice(2)`, `eventfd`, `signalfd`, and UDP local-address tracking (`IP_PKTINFO` / `IPV6_RECVPKTINFO`) use Linux interfaces.
+Linux (`epoll`, `splice`, `eventfd`, `signalfd`, `recvmmsg`, `SO_REUSEPORT`, `AF_VSOCK`, `IP_PKTINFO`, `IPV6_RECVPKTINFO`).
 
 ## Examples
 
@@ -278,9 +280,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 </details>
 
-### Decide for each connection
+### Decide per connection, prepend sniffed bytes, and drain cleanly
 
-Only the library does this: a function of the caller decides. The example is for TCP, and UDP has the same (inspecting `from()`, `to()`, and `first()`).
+Only the library does this: a function of the caller inspects the start of a connection, sets per-connection controls, and hands off to the `epoll` loop. UDP has the same (`from()`, `to()`, `first()`).
 
 <details>
 <summary>With the library</summary>
@@ -291,6 +293,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn Error>> {
     // A server that sends back what it receives.
@@ -303,12 +306,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
 
     // A client starts with a six-byte header. Connections carrying `hello:`
-    // are joined with that prefix passed through untouched, and what they
-    // carried is reported via `on_end`. All others are closed.
+    // are joined with that prefix passed through untouched, per-connection
+    // limits applied, and byte counts reported via `on_end`. Others close.
     let (teller, carried) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?;
-    let _serving = wire::tcp::serve(listener, 16, None, move |connection| {
+    let serving = wire::tcp::serve(listener, 16, None, move |connection| {
         let mut prefix = [0u8; 6];
         let mut client = connection.client();
         if client.read_exact(&mut prefix).is_ok() && &prefix == b"hello:" {
@@ -317,6 +320,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let teller = teller.clone();
                 connection
                     .prepend(prefix)
+                    .idle(Some(Duration::from_secs(30)))
+                    .max_bytes(1024)
                     .on_end(move |sent, received| {
                         let _ = teller.send((number, (sent, received)));
                     })
@@ -340,6 +345,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(answer, "hello:ping");
     // Connection 2 carried ten bytes each way.
     assert_eq!(carried.recv()?, (2, (10, 10)));
+
+    // Gracefully drain and inspect final counters.
+    let stats = serving.drain(Some(Duration::from_secs(1)));
+    assert_eq!(stats.accepted, 2);
+    assert_eq!(stats.joined, 1);
+    assert_eq!((stats.sent, stats.received), (10, 10));
     Ok(())
 }
 ```

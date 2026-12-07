@@ -338,3 +338,111 @@ fn dropping_it_ends_every_connection_and_closes_the_socket() {
     // The address is free: another socket takes it.
     UdpSocket::bind(served).unwrap();
 }
+
+/// Per-connection `idle`, `max_duration`, `max_bytes`, `stats`, `drain`,
+/// `bind_reuseport`, and `connect_from` all work on UDP.
+#[test]
+fn per_connection_limits_stats_drain_and_reuseport() {
+    let shout = Shout::at("127.0.0.1:0");
+    let to = shout.address;
+    let socket = udp::bind_reuseport(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let served = socket.local_addr().unwrap();
+    // Verify a second `SO_REUSEPORT` socket can bind the exact same UDP port.
+    let second = udp::bind_reuseport(served).unwrap();
+    drop(second);
+
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let serving = udp::serve(socket, 64, NEVER_QUIET, move |connection| {
+        let dest = udp::connect_from(IpAddr::V4([127, 0, 0, 2].into()), to).unwrap();
+        let ended_tx = ended_tx.clone();
+        match connection.first() {
+            b"cap" => connection
+                .max_bytes(6)
+                .on_end(move |s, r| {
+                    let _ = ended_tx.send(("cap", s, r));
+                })
+                .join(dest),
+            b"short" => connection
+                .idle(Duration::from_millis(150))
+                .on_end(move |s, r| {
+                    let _ = ended_tx.send(("short", s, r));
+                })
+                .join(dest),
+            b"hard" => connection
+                .max_duration(Duration::from_millis(200))
+                .on_end(move |s, r| {
+                    let _ = ended_tx.send(("hard", s, r));
+                })
+                .join(dest),
+            _ => connection
+                .idle(Duration::from_millis(250))
+                .on_end(move |s, r| {
+                    let _ = ended_tx.send(("drain", s, r));
+                })
+                .join(dest),
+        }
+    })
+    .unwrap();
+
+    // 1. `max_bytes = 6`: "cap" (3 sent) + "CAP" (3 received) = 6 -> ends immediately.
+    let s1 = toward(served);
+    assert_eq!(ask(&s1, b"cap"), b"CAP");
+    assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok(("cap", 3, 3)));
+    assert!(
+        shout
+            .sources()
+            .iter()
+            .any(|addr| addr.ip() == IpAddr::V4([127, 0, 0, 2].into()))
+    );
+
+    // 2. Per-connection `idle` override (150ms vs 60s server default).
+    let s2 = toward(served);
+    assert_eq!(ask(&s2, b"short"), b"SHORT");
+    assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok(("short", 5, 5)));
+
+    // 3. Per-connection `max_duration` ends even while datagrams keep flowing.
+    let s3 = toward(served);
+    assert_eq!(ask(&s3, b"hard"), b"HARD");
+    let started = Instant::now();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let keep_sending = thread::spawn(move || {
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = s3.send(b"more");
+            thread::sleep(Duration::from_millis(40));
+        }
+    });
+    let (tag, sent, _) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    keep_sending.join().unwrap();
+    assert_eq!(tag, "hard");
+    assert!(sent >= 4);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Wait out any trailing datagram sent just as `hard` closed, if any.
+    while ended_rx.try_recv().is_ok() {}
+
+    // 4. `drain(None)` refuses new senders while letting an existing session finish.
+    let s4 = toward(served);
+    assert_eq!(ask(&s4, b"keep"), b"KEEP");
+    let draining = thread::spawn(move || serving.drain(None));
+    thread::sleep(Duration::from_millis(40));
+    let newcomer = toward(served);
+    newcomer
+        .set_read_timeout(Some(Duration::from_millis(120)))
+        .unwrap();
+    newcomer.send(b"new").unwrap();
+    assert!(newcomer.recv(&mut [0u8; 16]).is_err());
+
+    let stats = draining.join().unwrap();
+    let mut saw_drain = false;
+    while let Ok((tag, s, r)) = ended_rx.try_recv() {
+        if tag == "drain" && s == 4 && r == 4 {
+            saw_drain = true;
+        }
+    }
+    assert!(saw_drain, "existing UDP session should finish during drain");
+    assert_eq!(stats.active, 0);
+    assert!(stats.accepted >= 4);
+    assert!(stats.joined >= 4);
+    assert!(stats.sent >= 16);
+}

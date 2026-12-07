@@ -1,0 +1,356 @@
+//! Low-level Linux socket options and helpers shared across TCP, UDP, and
+//! vsock: raw sockaddr conversion, `TCP_KEEPALIVE`, `SO_REUSEPORT`, outbound
+//! local-address binding, and timed non-blocking connects.
+
+use std::io;
+use std::mem;
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
+    UdpSocket,
+};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::ptr;
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::Errno;
+
+use crate::idle;
+
+/// TCP keepalive parameters applied to joined TCP sockets.
+///
+/// Unlike an idle timeout, keepalive probes detect silently dead peers
+/// (crashed hosts or dropped NAT entries) without closing healthy quiet
+/// connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keepalive {
+    /// How long a TCP connection may be quiet before the first probe is sent
+    /// (`TCP_KEEPIDLE`, rounded up to at least 1 second).
+    pub idle: Duration,
+    /// Delay between unanswered probes (`TCP_KEEPINTVL`, at least 1 second).
+    pub interval: Duration,
+    /// Number of unanswered probes before the connection is dropped
+    /// (`TCP_KEEPCNT`, at least 1).
+    pub count: u32,
+}
+
+impl Keepalive {
+    /// Builds keepalive parameters from an idle time, sending 3 probes spaced
+    /// at one-third of `idle` (at least 1 second apart).
+    pub fn from_idle(idle: Duration) -> Keepalive {
+        let idle = idle.max(Duration::from_secs(1));
+        let interval = (idle / 3).max(Duration::from_secs(1));
+        Keepalive {
+            idle,
+            interval,
+            count: 3,
+        }
+    }
+}
+
+/// Enables `SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, and `TCP_KEEPCNT`
+/// on a TCP socket file descriptor.
+pub(crate) fn apply_keepalive(fd: BorrowedFd<'_>, keepalive: Keepalive) -> io::Result<()> {
+    let raw = fd.as_raw_fd();
+    let on: libc::c_int = 1;
+    let idle = secs_c_int(keepalive.idle);
+    let interval = secs_c_int(keepalive.interval);
+    let count = keepalive.count.clamp(1, libc::c_int::MAX as u32) as libc::c_int;
+    set_int_opt(raw, libc::SOL_SOCKET, libc::SO_KEEPALIVE, on)?;
+    set_int_opt(raw, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle)?;
+    set_int_opt(raw, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, interval)?;
+    set_int_opt(raw, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, count)
+}
+
+/// Binds a TCP listening socket with `SO_REUSEADDR` and `SO_REUSEPORT` so
+/// multiple independent [`Serving`](crate::Serving) loops can share one port
+/// across cores.
+pub(crate) fn bind_tcp_reuseport(addr: SocketAddr) -> io::Result<TcpListener> {
+    let domain = domain_of(addr);
+    let fd = open_socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC)?;
+    set_int_opt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    set_int_opt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    bind_raw(fd.as_fd(), addr)?;
+    // SAFETY: `fd` is a valid bound stream socket.
+    let rc = unsafe { libc::listen(fd.as_raw_fd(), 1024) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is an owned listening TCP socket transferred to `TcpListener`.
+    Ok(unsafe { TcpListener::from_raw_fd(into_raw(fd)) })
+}
+
+/// Binds a UDP socket with `SO_REUSEADDR` and `SO_REUSEPORT` so multiple
+/// independent [`Serving`](crate::Serving) loops can share one port across
+/// cores.
+pub(crate) fn bind_udp_reuseport(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let domain = domain_of(addr);
+    let fd = open_socket(domain, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC)?;
+    set_int_opt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    set_int_opt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    bind_raw(fd.as_fd(), addr)?;
+    // SAFETY: `fd` is an owned bound UDP socket transferred to `UdpSocket`.
+    Ok(unsafe { UdpSocket::from_raw_fd(into_raw(fd)) })
+}
+
+/// Connects a TCP stream to `target` from local IP `source` within `timeout`.
+pub(crate) fn connect_tcp_from(
+    source: IpAddr,
+    target: SocketAddr,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    if source.is_ipv4() != target.is_ipv4() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "source IP family does not match target address",
+        ));
+    }
+    let domain = domain_of(target);
+    let fd = open_socket(
+        domain,
+        libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+    )?;
+    bind_raw(fd.as_fd(), SocketAddr::new(source, 0))?;
+    let (raw, len) = raw_sockaddr(target);
+    connect_nonblocking(fd.as_fd(), ptr::from_ref(&raw).cast(), len, timeout)?;
+    set_nonblocking(fd.as_fd(), false)?;
+    // SAFETY: `fd` is an owned connected blocking TCP socket.
+    Ok(unsafe { TcpStream::from_raw_fd(into_raw(fd)) })
+}
+
+/// Opens a UDP socket bound to local IP `source` (ephemeral port) and
+/// connected to `target`.
+pub(crate) fn connect_udp_from(source: IpAddr, target: SocketAddr) -> io::Result<UdpSocket> {
+    if source.is_ipv4() != target.is_ipv4() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "source IP family does not match target address",
+        ));
+    }
+    let socket = UdpSocket::bind(SocketAddr::new(source, 0))?;
+    socket.connect(target)?;
+    Ok(socket)
+}
+
+/// Completes a non-blocking `connect(2)` call within `timeout`.
+pub(crate) fn connect_nonblocking(
+    fd: BorrowedFd<'_>,
+    addr: *const libc::sockaddr,
+    len: libc::socklen_t,
+    timeout: Duration,
+) -> io::Result<()> {
+    // SAFETY: `fd` is valid and `addr` points to `len` initialized sockaddr bytes.
+    let rc = unsafe { libc::connect(fd.as_raw_fd(), addr, len) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EINPROGRESS) {
+        return Err(error);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
+        };
+        let spec = idle::timespec(Some(left));
+        let mut watch = [PollFd::new(&fd, PollFlags::OUT)];
+        match poll(&mut watch, spec.as_ref()) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")),
+            Ok(_) => break,
+            Err(Errno::INTR) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let mut so_error: libc::c_int = 0;
+    let mut opt_len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `so_error` is a valid `c_int` matching `opt_len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            ptr::from_mut(&mut so_error).cast(),
+            &raw mut opt_len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if so_error != 0 {
+        return Err(io::Error::from_raw_os_error(so_error));
+    }
+    Ok(())
+}
+
+/// Sets or clears `O_NONBLOCK` on a file descriptor.
+pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, nonblocking: bool) -> io::Result<()> {
+    let flag: libc::c_int = i32::from(nonblocking);
+    // SAFETY: `FIONBIO` takes a pointer to `c_int`.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONBIO, &raw const flag) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Sets `SO_RCVTIMEO` or `SO_SNDTIMEO` on a socket file descriptor.
+pub(crate) fn set_timeout(
+    fd: BorrowedFd<'_>,
+    option: libc::c_int,
+    dur: Option<Duration>,
+) -> io::Result<()> {
+    let tv = match dur {
+        Some(d) if d.is_zero() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot set a 0 duration timeout",
+            ));
+        }
+        Some(d) => {
+            let mut tv = libc::timeval {
+                tv_sec: libc::time_t::try_from(d.as_secs()).unwrap_or(libc::time_t::MAX),
+                tv_usec: libc::suseconds_t::from(d.subsec_micros()),
+            };
+            if tv.tv_sec == 0 && tv.tv_usec == 0 {
+                tv.tv_usec = 1;
+            }
+            tv
+        }
+        None => libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+    };
+    // SAFETY: `SO_RCVTIMEO` and `SO_SNDTIMEO` take a `libc::timeval`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            ptr::from_ref(&tv).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// An address as the system holds it, and how many bytes of it count.
+pub(crate) fn raw_sockaddr(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    // SAFETY: every field is a number, for which zero is a value.
+    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let length = match address {
+        SocketAddr::V4(address) => {
+            // SAFETY: as above.
+            let mut inside: libc::sockaddr_in = unsafe { mem::zeroed() };
+            inside.sin_family = libc::AF_INET as libc::sa_family_t;
+            inside.sin_port = address.port().to_be();
+            inside.sin_addr.s_addr = u32::from(*address.ip()).to_be();
+            // SAFETY: `storage` is sized and aligned for any sockaddr family.
+            unsafe { ptr::write(ptr::from_mut(&mut storage).cast(), inside) };
+            size_of::<libc::sockaddr_in>()
+        }
+        SocketAddr::V6(address) => {
+            // SAFETY: as above.
+            let mut inside: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+            inside.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            inside.sin6_port = address.port().to_be();
+            inside.sin6_flowinfo = address.flowinfo();
+            inside.sin6_addr.s6_addr = address.ip().octets();
+            inside.sin6_scope_id = address.scope_id();
+            // SAFETY: `storage` is sized and aligned for any sockaddr family.
+            unsafe { ptr::write(ptr::from_mut(&mut storage).cast(), inside) };
+            size_of::<libc::sockaddr_in6>()
+        }
+    };
+    (storage, length as libc::socklen_t)
+}
+
+/// The address that the system wrote, or `None` for a family that is
+/// neither IPv4 nor IPv6.
+pub(crate) fn socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match libc::c_int::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says which address the storage holds.
+            let inside: libc::sockaddr_in = unsafe { ptr::read(ptr::from_ref(storage).cast()) };
+            let host = Ipv4Addr::from(u32::from_be(inside.sin_addr.s_addr));
+            let port = u16::from_be(inside.sin_port);
+            Some(SocketAddr::V4(SocketAddrV4::new(host, port)))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family says which address the storage holds.
+            let inside: libc::sockaddr_in6 = unsafe { ptr::read(ptr::from_ref(storage).cast()) };
+            let host = Ipv6Addr::from(inside.sin6_addr.s6_addr);
+            let port = u16::from_be(inside.sin6_port);
+            let (flow, scope) = (inside.sin6_flowinfo, inside.sin6_scope_id);
+            Some(SocketAddr::V6(SocketAddrV6::new(host, port, flow, scope)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn open_socket(domain: libc::c_int, ty: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: creates a new socket descriptor; checked for `< 0` before wrapping.
+    let fd = unsafe { libc::socket(domain, ty, 0) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: `fd` is a newly created valid file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn bind_raw(fd: BorrowedFd<'_>, addr: SocketAddr) -> io::Result<()> {
+    let (raw, len) = raw_sockaddr(addr);
+    // SAFETY: `raw` holds `len` valid sockaddr bytes for `fd`.
+    let rc = unsafe { libc::bind(fd.as_raw_fd(), ptr::from_ref(&raw).cast(), len) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn set_int_opt(
+    fd: libc::c_int,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: all options used here take a `c_int`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            ptr::from_ref(&value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn domain_of(addr: SocketAddr) -> libc::c_int {
+    match addr {
+        SocketAddr::V4(_) => libc::AF_INET,
+        SocketAddr::V6(_) => libc::AF_INET6,
+    }
+}
+
+fn secs_c_int(d: Duration) -> libc::c_int {
+    d.as_secs().clamp(1, libc::c_int::MAX as u64) as libc::c_int
+}
+
+fn into_raw(fd: OwnedFd) -> libc::c_int {
+    use std::os::fd::IntoRawFd;
+    fd.into_raw_fd()
+}

@@ -1,7 +1,7 @@
 //! What a stream of bytes is carried with, whichever kind of socket carries
 //! it: serves a listening socket on a single `epoll` loop, runs callers'
-//! synchronous decision functions on cached workers, and joins accepted
-//! connections with zero-copy `splice(2)` when available.
+//! synchronous decision functions on cached workers, and delegates joined
+//! pairs to [`crate::bridge::PairPool`].
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -16,13 +16,12 @@ use rustix::buffer::spare_capacity;
 use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
 use rustix::io::Errno;
 
-use crate::copy::{Half, Pump, Step};
-use crate::idle::{self, Idle};
+use crate::bridge::{JoinOptions, PairPool, WAKE, decode_token};
+use crate::copy::Pump;
+use crate::idle;
+use crate::socket::{self, Keepalive};
 use crate::workers::Workers;
-use crate::{OnEnd, Serving, Wake};
-
-/// Token for the `eventfd` that wakes the `epoll` loop.
-const WAKE: u64 = 0;
+use crate::{Counters, Serving, Wake};
 
 /// Token for the listening socket.
 const LISTENER: u64 = 1;
@@ -33,19 +32,20 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 /// Maximum `epoll` events pulled per wait call.
 const EVENT_BATCH: usize = 64;
 
-/// A connection that carries a stream of bytes: one of TCP, or one of a
-/// Unix socket. Either can be joined to either.
+/// A connection that carries a stream of bytes: TCP, Unix domain socket, or
+/// Linux `AF_VSOCK`. Any kind can be joined to any other.
 pub trait Stream: carried::Carried {}
 
 impl Stream for TcpStream {}
 impl Stream for UnixStream {}
 
-/// What the crate does with a connection of either kind. Nothing outside
+/// What the crate does with a connection of any stream kind. Nothing outside
 /// the crate can name it, so no other kind can be added.
 pub(crate) mod carried {
     use std::fmt::Debug;
+    use std::sync::Arc;
 
-    use super::{AsFd, Read, Shutdown, TcpStream, UnixStream, Write, io};
+    use super::{AsFd, Keepalive, Read, Shutdown, TcpStream, UnixStream, Write, io, socket};
 
     pub trait Carried: AsFd + Debug + Send + Sync + 'static {
         /// Reads available bytes without looping.
@@ -54,9 +54,9 @@ pub(crate) mod carried {
         fn write_once(&self, bytes: &[u8]) -> io::Result<usize>;
         /// Ends one way of the connection, or both.
         fn end(&self, how: Shutdown);
-        /// Clears any pre-join timeouts, turns off Nagle where applicable,
-        /// and switches the socket to non-blocking mode for the `epoll` loop.
-        fn prepare_joined(&self) -> io::Result<()>;
+        /// Clears pre-join timeouts, applies optional TCP keepalive and
+        /// `TCP_NODELAY`, and switches the socket to non-blocking mode.
+        fn prepare_joined(&self, keepalive: Option<Keepalive>) -> io::Result<()>;
     }
 
     impl Carried for TcpStream {
@@ -72,11 +72,14 @@ pub(crate) mod carried {
             let _ = self.shutdown(how);
         }
 
-        fn prepare_joined(&self) -> io::Result<()> {
+        fn prepare_joined(&self, keepalive: Option<Keepalive>) -> io::Result<()> {
             let _ = self.set_read_timeout(None);
             let _ = self.set_write_timeout(None);
             // Without waiting for a full packet.
             let _ = self.set_nodelay(true);
+            if let Some(keepalive) = keepalive {
+                let _ = socket::apply_keepalive(self.as_fd(), keepalive);
+            }
             self.set_nonblocking(true)
         }
     }
@@ -94,10 +97,28 @@ pub(crate) mod carried {
             let _ = self.shutdown(how);
         }
 
-        fn prepare_joined(&self) -> io::Result<()> {
+        fn prepare_joined(&self, _keepalive: Option<Keepalive>) -> io::Result<()> {
             let _ = self.set_read_timeout(None);
             let _ = self.set_write_timeout(None);
             self.set_nonblocking(true)
+        }
+    }
+
+    impl<C: Carried> Carried for Arc<C> {
+        fn read_once(&self, buffer: &mut [u8]) -> io::Result<usize> {
+            (**self).read_once(buffer)
+        }
+
+        fn write_once(&self, bytes: &[u8]) -> io::Result<usize> {
+            (**self).write_once(bytes)
+        }
+
+        fn end(&self, how: Shutdown) {
+            (**self).end(how);
+        }
+
+        fn prepare_joined(&self, keepalive: Option<Keepalive>) -> io::Result<()> {
+            (**self).prepare_joined(keepalive)
         }
     }
 }
@@ -153,8 +174,7 @@ impl Listening for UnixListener {
 pub struct Connection<C: Stream> {
     number: u64,
     client: Option<Arc<C>>,
-    prefix: Vec<u8>,
-    on_end: Option<OnEnd>,
+    opts: JoinOptions,
     inbox: Arc<Inbox<C>>,
     pre_join: Arc<PreJoin>,
     handed_off: bool,
@@ -165,7 +185,7 @@ impl<C: Stream> fmt::Debug for Connection<C> {
         f.debug_struct("Connection")
             .field("number", &self.number)
             .field("client", &self.client)
-            .field("prefix_len", &self.prefix.len())
+            .field("prefix_len", &self.opts.prefix.len())
             .finish_non_exhaustive()
     }
 }
@@ -189,11 +209,38 @@ impl<C: Stream> Connection<C> {
     /// that they are sent to the destination first once joined.
     pub fn prepend(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         let bytes = bytes.into();
-        if self.prefix.is_empty() {
-            self.prefix = bytes;
+        if self.opts.prefix.is_empty() {
+            self.opts.prefix = bytes;
         } else {
-            self.prefix.extend_from_slice(&bytes);
+            self.opts.prefix.extend_from_slice(&bytes);
         }
+        self
+    }
+
+    /// Overrides the server's quiet time for this connection once joined.
+    pub fn idle(mut self, idle: Option<Duration>) -> Self {
+        self.opts.idle = Some(idle);
+        self
+    }
+
+    /// Sets a hard lifetime limit for this connection once joined, even
+    /// while bytes continue to flow.
+    pub fn max_duration(mut self, limit: Duration) -> Self {
+        self.opts.max_duration = Some(limit);
+        self
+    }
+
+    /// Caps total cumulative bytes carried across both directions once
+    /// joined.
+    pub fn max_bytes(mut self, limit: u64) -> Self {
+        self.opts.max_bytes = Some(limit);
+        self
+    }
+
+    /// Enables TCP keepalive on whichever ends of this joined connection are
+    /// TCP sockets.
+    pub fn keepalive(mut self, keepalive: Keepalive) -> Self {
+        self.opts.keepalive = Some(keepalive);
         self
     }
 
@@ -204,14 +251,14 @@ impl<C: Stream> Connection<C> {
     /// It runs on the serving loop thread, so it should stay brief and
     /// non-blocking. It is not called if the connection is never joined.
     pub fn on_end(mut self, f: impl FnOnce(u64, u64) + Send + 'static) -> Self {
-        self.on_end = Some(Box::new(f));
+        self.opts.on_end = Some(Box::new(f));
         self
     }
 
-    /// Joins the connection to `destination`, which may be of either kind:
-    /// hands both sockets off immediately to the serving loop so bytes flow
-    /// both ways until both sides finish sending, one breaks, neither sends
-    /// for the quiet time, or the serving stops.
+    /// Joins the connection to `destination`, which may be of any [`Stream`]
+    /// kind: hands both sockets off immediately to the serving loop so bytes
+    /// flow both ways until both sides finish sending, one breaks, a limit
+    /// elapses, or the serving stops.
     pub fn join<D: Stream>(mut self, destination: D) {
         self.handed_off = true;
         let Some(client) = self.client.take() else {
@@ -225,8 +272,7 @@ impl<C: Stream> Connection<C> {
             id: self.number,
             client,
             destination,
-            prefix: std::mem::take(&mut self.prefix),
-            on_end: self.on_end.take(),
+            opts: std::mem::take(&mut self.opts),
         });
     }
 }
@@ -267,22 +313,24 @@ pub(crate) fn serve<L: Listening>(
             EventFlags::IN,
         )?;
     }
+    let counters = Arc::new(Counters::default());
     let loop_wake = Arc::clone(&wake);
-    Serving::spawn(wake, move || {
+    let loop_counters = Arc::clone(&counters);
+    Serving::spawn(wake, counters, move || {
         let inbox = Arc::new(Inbox::new(Arc::clone(&loop_wake)));
         let workers = Workers::new(each);
+        let pool = PairPool::new(pump, idle, Arc::clone(&loop_counters));
         let mut engine = Engine {
             epoll,
             listener: Some(listener),
             listener_armed,
             accept_resume: None,
             wake: loop_wake,
+            counters: loop_counters,
             max_connections,
             active: 0,
             next_id: 0,
-            pump,
-            idle: idle.map(Idle::new),
-            joined: HashMap::new(),
+            pool,
             pre_join: Arc::new(PreJoin::default()),
             inbox,
             workers,
@@ -297,8 +345,7 @@ enum Command<C: Stream> {
         id: u64,
         client: Arc<C>,
         destination: Box<dyn Carried>,
-        prefix: Vec<u8>,
-        on_end: Option<OnEnd>,
+        opts: JoinOptions,
     },
     Closed,
 }
@@ -385,30 +432,17 @@ impl PreJoin {
     }
 }
 
-/// One joined stream pair carried by the `epoll` loop.
-struct Joined<C: Stream> {
-    client: Arc<C>,
-    dest: Box<dyn Carried>,
-    client_events: Option<EventFlags>,
-    dest_events: Option<EventFlags>,
-    to_dest: Half,
-    to_client: Half,
-    last: Instant,
-    on_end: Option<OnEnd>,
-}
-
 struct Engine<L: Listening, F> {
     epoll: OwnedFd,
     listener: Option<L>,
     listener_armed: bool,
     accept_resume: Option<Instant>,
     wake: Arc<Wake>,
+    counters: Arc<Counters>,
     max_connections: usize,
     active: usize,
     next_id: u64,
-    pump: Pump,
-    idle: Option<Idle>,
-    joined: HashMap<u64, Joined<L::Client>>,
+    pool: PairPool,
     pre_join: Arc<PreJoin>,
     inbox: Arc<Inbox<L::Client>>,
     workers: Workers<Connection<L::Client>, F>,
@@ -424,8 +458,22 @@ where
         let mut commands: Vec<Command<L::Client>> = Vec::new();
         while !self.wake.is_stopped() {
             let now = Instant::now();
-            self.resume_accept_if_due(now);
-            self.expire_idle(now);
+            if self.wake.is_draining() {
+                self.close_listener();
+                self.process_inbox(&mut commands);
+                let expired = self.pool.expire(&self.epoll, now);
+                self.release(expired);
+                if self.active == 0 {
+                    break;
+                }
+                if self.wake.drain_deadline().is_some_and(|d| now >= d) {
+                    break;
+                }
+            } else {
+                self.resume_accept_if_due(now);
+                let expired = self.pool.expire(&self.epoll, now);
+                self.release(expired);
+            }
             let timeout = self.next_timeout(now);
             let spec = idle::timespec(timeout);
             events.clear();
@@ -438,16 +486,25 @@ where
             for event in events.drain(..) {
                 match event.data.u64() {
                     WAKE => {
-                        self.wake.drain();
+                        self.wake.drain_events();
                         if self.wake.is_stopped() {
                             break;
                         }
+                        if self.wake.is_draining() {
+                            self.close_listener();
+                        }
                         self.process_inbox(&mut commands);
                     }
-                    LISTENER => self.accept_ready(),
+                    LISTENER => {
+                        if !self.wake.is_draining() {
+                            self.accept_ready();
+                        }
+                    }
                     token => {
                         let (id, is_dest) = decode_token(token);
-                        self.handle_socket(id, is_dest, event.flags);
+                        if self.pool.handle(&self.epoll, id, is_dest, event.flags) {
+                            self.release(1);
+                        }
                     }
                 }
             }
@@ -458,9 +515,25 @@ where
     fn next_timeout(&self, now: Instant) -> Option<Duration> {
         let accept = self
             .accept_resume
+            .filter(|_| !self.wake.is_draining())
             .map(|at| at.saturating_duration_since(now));
-        let quiet = self.idle.as_ref().and_then(|idle| idle.next_timeout(now));
-        idle::earlier(accept, quiet)
+        let drain = self
+            .wake
+            .is_draining()
+            .then(|| self.wake.drain_deadline())
+            .flatten()
+            .map(|at| at.saturating_duration_since(now));
+        idle::earlier(idle::earlier(accept, drain), self.pool.next_timeout(now))
+    }
+
+    fn close_listener(&mut self) {
+        if let Some(listener) = self.listener.take() {
+            if self.listener_armed {
+                let _ = epoll::delete(&self.epoll, &listener);
+                self.listener_armed = false;
+            }
+            drop(listener);
+        }
     }
 
     fn resume_accept_if_due(&mut self, now: Instant) {
@@ -476,7 +549,9 @@ where
         let Some(listener) = self.listener.as_ref() else {
             return;
         };
-        let want = self.active < self.max_connections && self.accept_resume.is_none();
+        let want = self.active < self.max_connections
+            && self.accept_resume.is_none()
+            && !self.wake.is_draining();
         if want && !self.listener_armed {
             if epoll::add(
                 &self.epoll,
@@ -494,8 +569,23 @@ where
         }
     }
 
+    fn release(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let actual = count.min(self.active);
+        self.active -= actual;
+        for _ in 0..actual {
+            self.counters.dec_active();
+        }
+        self.sync_listener();
+    }
+
     fn accept_ready(&mut self) {
-        while self.active < self.max_connections && self.accept_resume.is_none() {
+        while self.active < self.max_connections
+            && self.accept_resume.is_none()
+            && !self.wake.is_draining()
+        {
             let Some(listener) = self.listener.as_ref() else {
                 return;
             };
@@ -509,14 +599,15 @@ where
                     let connection = Connection {
                         number: id,
                         client: Some(client),
-                        prefix: Vec::new(),
-                        on_end: None,
+                        opts: JoinOptions::default(),
                         inbox: Arc::clone(&self.inbox),
                         pre_join: Arc::clone(&self.pre_join),
                         handed_off: false,
                     };
                     if self.workers.submit(connection) {
                         self.active += 1;
+                        self.counters.inc_accepted();
+                        self.counters.inc_active();
                     } else {
                         // No worker thread could be started; `connection` was
                         // dropped inside `submit`, closing its socket.
@@ -540,293 +631,50 @@ where
         self.inbox.drain(commands);
         for command in commands.drain(..) {
             match command {
-                Command::Closed => {
-                    self.active = self.active.saturating_sub(1);
-                    self.sync_listener();
-                }
+                Command::Closed => self.release(1),
                 Command::Join {
                     id,
                     client,
                     destination,
-                    prefix,
-                    on_end,
-                } => self.on_join(id, client, destination, prefix, on_end),
-            }
-        }
-    }
-
-    fn on_join(
-        &mut self,
-        id: u64,
-        client: Arc<L::Client>,
-        dest: Box<dyn Carried>,
-        prefix: Vec<u8>,
-        on_end: Option<OnEnd>,
-    ) {
-        let zero_idle = self.idle.as_ref().is_some_and(|i| i.limit().is_zero());
-        if zero_idle || client.prepare_joined().is_err() || dest.prepare_joined().is_err() {
-            client.end(Shutdown::Both);
-            dest.end(Shutdown::Both);
-            self.active = self.active.saturating_sub(1);
-            self.sync_listener();
-            if let Some(f) = on_end {
-                f(0, 0);
-            }
-            return;
-        }
-        let mut to_dest = Half::with_prefix(prefix);
-        if to_dest.has_pending() && matches!(Pump::flush(&mut to_dest, &*dest), Step::Broken) {
-            let sent = to_dest.bytes;
-            client.end(Shutdown::Both);
-            dest.end(Shutdown::Both);
-            self.active = self.active.saturating_sub(1);
-            self.sync_listener();
-            if let Some(f) = on_end {
-                f(sent, 0);
-            }
-            return;
-        }
-        let now = Instant::now();
-        let mut entry = Joined {
-            client,
-            dest,
-            client_events: None,
-            dest_events: None,
-            to_dest,
-            to_client: Half::default(),
-            last: now,
-            on_end,
-        };
-        let registered = sync_pair(&self.epoll, id, &mut entry);
-        if !registered {
-            let sent = entry.to_dest.bytes;
-            unregister_pair(&self.epoll, &mut entry);
-            entry.client.end(Shutdown::Both);
-            entry.dest.end(Shutdown::Both);
-            self.active = self.active.saturating_sub(1);
-            self.sync_listener();
-            if let Some(f) = entry.on_end {
-                f(sent, 0);
-            }
-            return;
-        }
-        self.joined.insert(id, entry);
-        if let Some(idle) = &mut self.idle {
-            idle.schedule(id, now);
-        }
-    }
-
-    fn handle_socket(&mut self, id: u64, is_dest: bool, flags: EventFlags) {
-        let Some(entry) = self.joined.get_mut(&id) else {
-            return;
-        };
-        let writable = flags.intersects(EventFlags::OUT | EventFlags::ERR | EventFlags::HUP);
-        let readable = flags.intersects(EventFlags::IN | EventFlags::ERR | EventFlags::HUP);
-        let mut written = false;
-        let mut broken = false;
-
-        if is_dest {
-            if writable && entry.to_dest.has_pending() {
-                match Pump::flush(&mut entry.to_dest, &*entry.dest) {
-                    Step::Open { written: w } | Step::Eof { written: w } => written |= w,
-                    Step::Broken => broken = true,
+                    opts,
+                } => {
+                    if !self
+                        .pool
+                        .add(&self.epoll, id, Box::new(client), destination, opts)
+                    {
+                        self.release(1);
+                    }
                 }
             }
-            if !broken && readable && !entry.to_client.eof && !entry.to_client.has_pending() {
-                match self
-                    .pump
-                    .transfer(&mut entry.to_client, &*entry.dest, &*entry.client)
-                {
-                    Step::Open { written: w } | Step::Eof { written: w } => written |= w,
-                    Step::Broken => broken = true,
-                }
-            }
-        } else {
-            if writable && entry.to_client.has_pending() {
-                match Pump::flush(&mut entry.to_client, &*entry.client) {
-                    Step::Open { written: w } | Step::Eof { written: w } => written |= w,
-                    Step::Broken => broken = true,
-                }
-            }
-            if !broken && readable && !entry.to_dest.eof && !entry.to_dest.has_pending() {
-                match self
-                    .pump
-                    .transfer(&mut entry.to_dest, &*entry.client, &*entry.dest)
-                {
-                    Step::Open { written: w } | Step::Eof { written: w } => written |= w,
-                    Step::Broken => broken = true,
-                }
-            }
-        }
-
-        if broken {
-            self.finish(id, false);
-            return;
-        }
-        if written {
-            entry.last = Instant::now();
-        }
-        if entry.to_dest.eof && entry.to_client.eof {
-            self.finish(id, true);
-            return;
-        }
-        if !sync_pair(&self.epoll, id, entry) {
-            self.finish(id, false);
-        }
-    }
-
-    fn expire_idle(&mut self, now: Instant) {
-        let Some(mut idle) = self.idle.take() else {
-            return;
-        };
-        let mut expired = Vec::new();
-        idle.expire(
-            now,
-            |id| self.joined.get(&id).map(|entry| entry.last),
-            |id| expired.push(id),
-        );
-        self.idle = Some(idle);
-        for id in expired {
-            self.finish(id, false);
-        }
-    }
-
-    fn finish(&mut self, id: u64, clean: bool) {
-        let Some(mut entry) = self.joined.remove(&id) else {
-            return;
-        };
-        unregister_pair(&self.epoll, &mut entry);
-        if !clean {
-            entry.client.end(Shutdown::Both);
-            entry.dest.end(Shutdown::Both);
-        }
-        let (sent, received) = (entry.to_dest.bytes, entry.to_client.bytes);
-        let on_end = entry.on_end.take();
-        drop(entry);
-        self.active = self.active.saturating_sub(1);
-        self.sync_listener();
-        if let Some(idle) = &mut self.idle {
-            let joined = &self.joined;
-            idle.compact(joined.len(), |id| joined.contains_key(&id));
-        }
-        if let Some(f) = on_end {
-            f(sent, received);
         }
     }
 
     fn shutdown(&mut self, commands: &mut Vec<Command<L::Client>>) {
-        if let Some(listener) = self.listener.take() {
-            if self.listener_armed {
-                let _ = epoll::delete(&self.epoll, &listener);
-                self.listener_armed = false;
-            }
-            drop(listener);
-        }
-        let ids: Vec<u64> = self.joined.keys().copied().collect();
-        for id in ids {
-            self.finish(id, false);
-        }
+        self.close_listener();
+        let closed = self.pool.close_all(&self.epoll);
+        self.release(closed);
         self.pre_join.end();
         self.workers.shutdown();
         commands.clear();
         self.inbox.drain(commands);
         for command in commands.drain(..) {
-            if let Command::Join {
-                client,
-                destination,
-                on_end,
-                ..
-            } = command
-            {
-                client.end(Shutdown::Both);
-                destination.end(Shutdown::Both);
-                if let Some(f) = on_end {
-                    f(0, 0);
+            match command {
+                Command::Closed => self.release(1),
+                Command::Join {
+                    client,
+                    destination,
+                    opts,
+                    ..
+                } => {
+                    client.end(Shutdown::Both);
+                    destination.end(Shutdown::Both);
+                    self.release(1);
+                    if let Some(f) = opts.on_end {
+                        f(0, 0);
+                    }
                 }
             }
         }
-    }
-}
-
-fn client_token(id: u64) -> EventData {
-    EventData::new_u64(id << 1)
-}
-
-fn dest_token(id: u64) -> EventData {
-    EventData::new_u64((id << 1) | 1)
-}
-
-fn decode_token(token: u64) -> (u64, bool) {
-    (token >> 1, (token & 1) != 0)
-}
-
-/// Synchronizes `epoll` interest flags for both ends of a joined pair.
-///
-/// An end with no wanted events is removed from `epoll` completely so a
-/// half-closed socket cannot spin on `EPOLLHUP`.
-fn sync_pair<C: Stream>(epoll: &OwnedFd, id: u64, entry: &mut Joined<C>) -> bool {
-    let mut want_client = EventFlags::empty();
-    if !entry.to_dest.eof && !entry.to_dest.has_pending() {
-        want_client |= EventFlags::IN;
-    }
-    if entry.to_client.has_pending() {
-        want_client |= EventFlags::OUT;
-    }
-
-    let mut want_dest = EventFlags::empty();
-    if !entry.to_client.eof && !entry.to_client.has_pending() {
-        want_dest |= EventFlags::IN;
-    }
-    if entry.to_dest.has_pending() {
-        want_dest |= EventFlags::OUT;
-    }
-
-    sync_fd(
-        epoll,
-        &*entry.client,
-        client_token(id),
-        &mut entry.client_events,
-        want_client,
-    ) && sync_fd(
-        epoll,
-        &*entry.dest,
-        dest_token(id),
-        &mut entry.dest_events,
-        want_dest,
-    )
-}
-
-fn sync_fd(
-    epoll: &OwnedFd,
-    socket: &dyn Carried,
-    token: EventData,
-    current: &mut Option<EventFlags>,
-    want: EventFlags,
-) -> bool {
-    let target = (!want.is_empty()).then_some(want);
-    if *current == target {
-        return true;
-    }
-    let result = match (*current, target) {
-        (None, Some(flags)) => epoll::add(epoll, socket.as_fd(), token, flags),
-        (Some(_), Some(flags)) => epoll::modify(epoll, socket.as_fd(), token, flags),
-        (Some(_), None) => epoll::delete(epoll, socket.as_fd()),
-        (None, None) => Ok(()),
-    };
-    if result.is_ok() {
-        *current = target;
-        true
-    } else {
-        false
-    }
-}
-
-fn unregister_pair<C: Stream>(epoll: &OwnedFd, entry: &mut Joined<C>) {
-    if entry.client_events.take().is_some() {
-        let _ = epoll::delete(epoll, &*entry.client);
-    }
-    if entry.dest_events.take().is_some() {
-        let _ = epoll::delete(epoll, entry.dest.as_fd());
     }
 }
 
