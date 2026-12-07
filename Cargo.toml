@@ -21,16 +21,9 @@ doc = false
 name = "command"
 required-features = ["command"]
 
-[[test]]
-name = "readme"
-required-features = ["command"]
-
 [dependencies]
 clic = { workspace = true, features = ["chain"], optional = true }
 humantime-serde = { workspace = true, optional = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["event"] }
 serde = { workspace = true, features = ["derive"], optional = true }
-
-[dev-dependencies]
-test-support = { path = "../test-support" }

@@ -9,7 +9,9 @@ use std::path::Path;
 use std::process::Command;
 use std::thread;
 
-use test_support::trial::{self, Trial};
+use trial::Trial;
+
+mod trial;
 
 /// Starts the command on a file that holds this text, followed by these
 /// operations.
