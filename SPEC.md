@@ -78,7 +78,7 @@ Root command driven by `clic` 1.1 (`#[derive(Clic)]`, `overrides = "both"`).
 
 - `SIGHUP` reloads `-c`/`--config` (or `WIRE_CONFIG`) files only. When no config file was given at startup, `SIGHUP` logs `SIGHUP ignored: no config file was given` to `stderr` and changes nothing.
 - On config-file reload: unchanged forwards stay untouched; target/limit-only changes hot-swap in place via `RwLock<Route>` and Unix socket `mode` changes `chmod` in place with zero listener downtime; new forwards are bound upfront before mutating anything; removed config forwards stop/drain; listener-setting changes rebind; control-added forwards are preserved; invalid configs or bind failures leave all running forwards untouched.
-- `--control <path>` runs on the main thread's `poll` loop alongside `signalfd` with a 2-second client timeout, an 8 KiB line limit, `0o600` permissions, and inode-checked cleanup on exit. Supports `add <name> <key=value>...`, `drop <name> [drain=<duration>]`, `list`, and `stats [name]`.
+- `--control <path>` runs non-blockingly on the main thread's `poll` loop alongside `signalfd` (up to 64 concurrent clients, 8 KiB line limit, 256 KiB per-client output buffer cap, `0o600` permissions, and inode-checked cleanup on exit), so persistent or stalled clients never delay signals or other clients. Supports `add <name> <key=value>...`, `drop <name> [drain=<duration>]`, `list`, and `stats [name]`.
 
 **`[forwards.<name>]` keys**
 
