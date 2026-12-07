@@ -5,6 +5,17 @@ edition = "2024"
 publish = false
 description = "Serve a listening socket, and join each connection it accepts to another one."
 
+# The crate is alone in its repository.
+[workspace]
+
+# The one place for the version of each dependency.
+[workspace.dependencies]
+clic = { git = "ssh://git@github.com/x-tangent-lab/clic.git", tag = "v0.1.0", default-features = false }
+humantime-serde = "1.1.1"
+libc = "0.2.191"
+rustix = "1.1.6"
+serde = "1.0.229"
+
 [features]
 default = ["command"]
 # The `wire` command, which carries the connections of one address to

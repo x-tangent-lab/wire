@@ -1,0 +1,5 @@
+# The one toolchain that every machine and CI build with.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

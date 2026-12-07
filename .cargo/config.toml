@@ -1,0 +1,4 @@
+# A crate that comes from a repository is fetched with the `git` of the
+# machine, which has the key that reaches a private one.
+[net]
+git-fetch-with-cli = true
