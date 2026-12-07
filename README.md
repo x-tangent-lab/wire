@@ -92,7 +92,7 @@ Linux. The part for UDP asks the system which of its addresses a datagram was se
 
 ## Examples
 
-The first example is a file, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. The second is code alone, since a file cannot say it. `cargo test` runs them all.
+The first example is a file, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. The second is code alone, since a file cannot say it. `cargo test` runs the code of both, and not the file and the commands of the first.
 
 The servers are on the loopback, so the examples need no internet. The commands use `python3` for the servers and `curl` for a client.
 
