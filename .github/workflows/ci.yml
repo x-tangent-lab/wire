@@ -1,0 +1,46 @@
+# Checks every pull request, and `main` after every merge.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A new push to a pull request replaces the run of the push before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check
+    # A machine of ours, which .github/runner.md describes. It has the key
+    # that fetches the crates of private repositories, and it keeps its files
+    # from one run to the next, so nothing is downloaded or built twice.
+    runs-on: self-hosted
+    timeout-minutes: 15
+    env:
+      # Outside the checkout, which is emptied before every run, so that
+      # only what changed is built again.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../wire-target
+    steps:
+      - name: Fetch the repository
+        uses: actions/checkout@v7
+        with:
+          # The machine outlives the run, so no access to GitHub stays on it.
+          persist-credentials: false
+
+      - name: Check the format
+        run: cargo fmt --check
+
+      - name: Check the lints, and refuse every warning
+        run: cargo clippy --locked --all-targets -- --deny warnings
+
+      - name: Run the tests, with the examples in code of the README
+        run: cargo test --locked
