@@ -11,7 +11,7 @@ These are the owner's rules. They come before any preference of yours.
 ## A library and a command, with a scope
 
 - The repository holds one crate with a stated scope: an independent library, and the command `wire`. It holds no logic that belongs to another scope.
-- The command does the job from a description given as a chain of TOML files and operations, which holds what the library is given, under the same names. The command can do nothing that the library cannot.
+- The command does the job from configuration files, environment variables, and CLI arguments via `clic`, holding what the library is given under the same names. The command can do nothing that the library cannot.
 - It knows nothing of the projects that use it, and names none: not in its code, its comments, its messages, its README or its examples.
 - Each file states its scope at its top, and holds nothing that belongs to another file's scope.
 - It is a generic solution to its problem. Do not assume it has one user: when it can offer everything its mechanism allows, it does.
