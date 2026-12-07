@@ -1,4 +1,4 @@
-//! The `port-forward` command, run as a user runs it: what it prints for each
+//! The `wire` command, run as a user runs it: what it prints for each
 //! connection, and what it refuses to serve.
 
 use std::fs;
@@ -16,7 +16,7 @@ use test_support::trial::{self, Trial};
 fn start(name: &str, text: &str, operations: &[&str]) -> Trial {
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("command-{name}.toml"));
     fs::write(&file, text).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_port-forward"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wire"));
     trial::start(command.arg("serve").arg(&file).args(operations)).unwrap()
 }
 
@@ -218,7 +218,7 @@ fn either_end_of_a_forward_may_be_a_unix_socket() {
     );
     fs::write(&file, text).unwrap();
     let start = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_port-forward"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wire"));
         trial::start(command.arg("serve").arg(&file)).unwrap()
     };
     let forward = start();

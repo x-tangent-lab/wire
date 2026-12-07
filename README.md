@@ -1,4 +1,4 @@
-# port-forward
+# wire
 
 Serve a socket, and join each connection that comes to it to another one, for TCP, for Unix sockets and for UDP.
 
@@ -44,12 +44,12 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and a command that does the plain case from a description. `port-forward serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It listens at each address that the description names, and carries each connection to the address that the description names for it, until it is killed.
+The crate is a library, and a command that does the plain case from a description. `wire serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It listens at each address that the description names, and carries each connection to the address that the description names for it, until it is killed.
 
 ```text
-port-forward serve forward.toml
-port-forward serve forward.toml ~forwards.web.to=127.0.0.1:9000
-port-forward serve forwards.db.listen=127.0.0.1:5432 forwards.db.to=db.example.com:5432
+wire serve forward.toml
+wire serve forward.toml ~forwards.web.to=127.0.0.1:9000
+wire serve forwards.db.listen=127.0.0.1:5432 forwards.db.to=db.example.com:5432
 ```
 
 **The description** holds a table `[forwards.<name>]` for each address to listen on, under a name that a later file or operation changes it by:
@@ -161,7 +161,7 @@ $ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & web=$!
 $ python3 served.py & socket=$!
 $ python3 shout.py & datagrams=$!
 $ until [ -S served.sock ]; do sleep 0.1; done
-$ port-forward serve forward.toml forwards.udp.listen=127.0.0.1:8745 forwards.udp.to=127.0.0.1:8747 forwards.udp.protocol=udp > forward.log & forward=$!
+$ wire serve forward.toml forwards.udp.listen=127.0.0.1:8745 forwards.udp.to=127.0.0.1:8747 forwards.udp.protocol=udp > forward.log & forward=$!
 $ until curl -sf -o page.html http://127.0.0.1:8739/; do sleep 0.1; done
 $ grep -c "Directory listing" page.html
 2
@@ -187,7 +187,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use std::time::Duration;
 
-use port_forward::{tcp, udp};
+use wire::{tcp, udp};
 
 fn main() -> Result<(), Box<dyn Error>> {
     // A web server stands here for a server that greets whoever connects.
@@ -199,7 +199,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     // A server on a Unix socket, which sends back what it is sent.
-    let path = std::env::temp_dir().join(format!("port-forward-{}.sock", std::process::id()));
+    let path = std::env::temp_dir().join(format!("wire-{}.sock", std::process::id()));
     let server = UnixListener::bind(&path)?;
     thread::spawn(move || {
         for connection in server.incoming() {
@@ -305,7 +305,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (teller, carried) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?;
-    let _serving = port_forward::tcp::serve(listener, 16, None, move |connection| {
+    let _serving = wire::tcp::serve(listener, 16, None, move |connection| {
         // The word and no more: what follows it is for the server.
         let mut word = [0u8; 6];
         let mut client = connection.client();

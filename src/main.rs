@@ -1,4 +1,4 @@
-//! The `port-forward` command: listens at each address that its
+//! The `wire` command: listens at each address that its
 //! description names, and carries each connection to the address that the
 //! description names for it.
 
@@ -16,8 +16,8 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use port_forward::{Connection, Serving, Stream, tcp, udp, unix};
 use serde::{Deserialize, Deserializer};
+use wire::{Connection, Serving, Stream, tcp, udp, unix};
 
 /// What the command is given.
 #[derive(Deserialize)]
@@ -97,7 +97,7 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
-    let failure = match clic::chain("port-forward", &["serve"], env::args_os().skip(1)) {
+    let failure = match clic::chain("wire", &["serve"], env::args_os().skip(1)) {
         Ok((_, chain)) => match start(&chain) {
             // The connections are carried on other threads, until the
             // command is killed.
@@ -108,7 +108,7 @@ fn main() -> ExitCode {
         },
         Err(usage) => usage,
     };
-    eprintln!("port-forward: {failure}");
+    eprintln!("wire: {failure}");
     ExitCode::FAILURE
 }
 

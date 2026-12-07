@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use port_forward::Serving;
-use port_forward::udp::{self, Connection};
+use wire::Serving;
+use wire::udp::{self, Connection};
 
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);

@@ -1,5 +1,5 @@
 [package]
-name = "port-forward"
+name = "wire"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -7,12 +7,12 @@ description = "Serve a listening socket, and join each connection it accepts to 
 
 [features]
 default = ["command"]
-# The `port-forward` command, which carries the connections of one address to
+# The `wire` command, which carries the connections of one address to
 # another as its chain of files and operations says.
 command = ["dep:clic", "dep:humantime-serde", "dep:serde"]
 
 [[bin]]
-name = "port-forward"
+name = "wire"
 required-features = ["command"]
 # The documentation of the crate is that of its library.
 doc = false
