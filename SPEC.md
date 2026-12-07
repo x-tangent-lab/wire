@@ -118,7 +118,7 @@ Root command driven by `clic` 1.0 (`#[derive(Clic)]`, `overrides = "both"`).
 - `src/udp.rs`: single-`epoll` UDP server with `recvmmsg` batching, per-connection limits, `stats`, `drain`, `bind_reuseport`, and `connect_from`.
 - `src/main.rs`: `wire` CLI via `clic` 1.0 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, `workers`, `source`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
 - `src/control.rs`: CLI-only owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
-- `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `trial/mod.rs`.
+- `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `trial/mod.rs`.
 
 ## Decisions
 
