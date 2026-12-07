@@ -807,3 +807,372 @@ fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
         "control socket should be removed on stop"
     );
 }
+
+/// Waits until a Unix socket path exists on disk, failing after 5 seconds.
+fn wait_for_path(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(path.exists(), "socket did not appear at {}", path.display());
+}
+
+/// Sends one control request and returns the first response line.
+fn ask_control(
+    reader: &mut std::io::BufReader<UnixStream>,
+    writer: &mut UnixStream,
+    req: &str,
+) -> String {
+    use std::io::BufRead;
+    writeln!(writer, "{req}").unwrap();
+    writer.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    line
+}
+
+/// Control-added forwards survive `SIGHUP` config reloads untouched (even when
+/// the config file defines a same-named forward or removes all config
+/// forwards), and `drop <name> drain=<duration>` refuses new connections while
+/// letting an active connection finish cleanly.
+#[test]
+fn control_forwards_survive_sighup_reload_and_support_drain() {
+    use std::io::BufReader;
+    use std::sync::{Arc, Barrier};
+
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-control-sighup");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let cfg_path = folder.join("forward.toml");
+    let ctl_path = folder.join("wire.ctl");
+
+    let backend_a = tagged_server("A");
+    let backend_b = tagged_server("B");
+    let cfg_addr = free_addr();
+
+    fs::write(
+        &cfg_path,
+        format!("[forwards.cfg]\nlisten = \"{cfg_addr}\"\nto = \"{backend_a}\"\n"),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward =
+        trial::start(cmd.arg("-c").arg(&cfg_path).arg("--control").arg(&ctl_path)).unwrap();
+    assert_eq!(forward.line(), Some(format!("listening on {cfg_addr}")));
+    wait_for_path(&ctl_path);
+
+    let ctl = UnixStream::connect(&ctl_path).unwrap();
+    let mut reader = BufReader::new(ctl.try_clone().unwrap());
+    let mut writer = ctl;
+
+    // Add a control-managed forward `dyn` pointing to backend A.
+    let added = ask_control(
+        &mut reader,
+        &mut writer,
+        &format!("add dyn listen=127.0.0.1:0 to={backend_a}"),
+    );
+    let dyn_place = added
+        .strip_prefix("ok dyn ")
+        .expect(&added)
+        .trim()
+        .to_owned();
+    assert_eq!(forward.line(), Some(format!("listening on {dyn_place}")));
+
+    // Reload config: hot-swap `cfg` -> backend B AND include a conflicting
+    // `[forwards.dyn]` entry pointing to backend B. `dyn` must stay untouched.
+    fs::write(
+        &cfg_path,
+        format!(
+            "[forwards.cfg]\nlisten = \"{cfg_addr}\"\nto = \"{backend_b}\"\n\n\
+             [forwards.dyn]\nlisten = \"127.0.0.1:0\"\nto = \"{backend_b}\"\n"
+        ),
+    )
+    .unwrap();
+    forward.reload();
+    assert_eq!(forward.line(), Some("reloaded".to_owned()));
+
+    assert_eq!(ping(&cfg_addr.to_string()), "B:ping");
+    let _ = forward.line(); // joined
+    let _ = forward.line(); // ended
+    assert_eq!(ping(&dyn_place), "A:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+
+    // Reload config with zero config forwards (valid because `--control` is on):
+    // `cfg` stops, while control-managed `dyn` continues serving.
+    fs::write(&cfg_path, "[forwards]\n").unwrap();
+    forward.reload();
+    assert_eq!(forward.line(), Some("reloaded".to_owned()));
+    assert_eq!(
+        TcpStream::connect(cfg_addr).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    assert_eq!(ping(&dyn_place), "A:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+
+    // Now test `drop <name> drain=2s`: start a gated backend that waits until
+    // we release it before answering.
+    let gate_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gate_addr = gate_listener.local_addr().unwrap();
+    let accepted = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let accepted_bg = Arc::clone(&accepted);
+    let release_bg = Arc::clone(&release);
+    let gate_thread = thread::spawn(move || {
+        let (mut stream, _) = gate_listener.accept().unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).unwrap();
+        accepted_bg.wait();
+        release_bg.wait();
+        stream.write_all(b"DRAINED").unwrap();
+    });
+
+    let added_slow = ask_control(
+        &mut reader,
+        &mut writer,
+        &format!("add slow listen=127.0.0.1:0 to={gate_addr}"),
+    );
+    let slow_place = added_slow
+        .strip_prefix("ok slow ")
+        .expect(&added_slow)
+        .trim()
+        .to_owned();
+    assert_eq!(forward.line(), Some(format!("listening on {slow_place}")));
+
+    let mut active = TcpStream::connect(&slow_place).unwrap();
+    active
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    active.write_all(b"hold").unwrap();
+    accepted.wait();
+
+    // Drop with a 2s drain on a separate control connection while `active` is open.
+    let ctl_for_drop = ctl_path.clone();
+    let drop_thread = thread::spawn(move || {
+        let mut s = UnixStream::connect(&ctl_for_drop).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let started = std::time::Instant::now();
+        let reply = ask_control(&mut r, &mut s, "drop slow drain=2s");
+        (reply, started.elapsed())
+    });
+
+    // Wait for `slow`'s listener to close while `active` is still draining.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Err(err) = TcpStream::connect(&slow_place)
+            && err.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "draining listener did not close"
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Release the backend; `active` must receive its full reply and `drop` finishes promptly.
+    release.wait();
+    let mut got = [0u8; 7];
+    active.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"DRAINED");
+    drop(active);
+
+    let (drop_reply, drop_elapsed) = drop_thread.join().unwrap();
+    assert_eq!(drop_reply, "ok slow\n");
+    assert!(
+        drop_elapsed < std::time::Duration::from_secs(2),
+        "drain should return as soon as active connection ends, took {drop_elapsed:?}"
+    );
+    gate_thread.join().unwrap();
+    drop((reader, writer));
+
+    forward.terminate();
+    let (status, stderr) = forward.ended().expect("exits cleanly");
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("reload skipped `dyn`"),
+        "expected skipped-control notice on stderr, got: {stderr}"
+    );
+    assert!(!ctl_path.exists());
+}
+
+/// Adversarial `--control` clients (oversized >8 KiB lines with or without
+/// newline, invalid UTF-8, silent/partial-line stalled peers, and rapid
+/// `add`/`drop` churn under concurrent traffic) never hang, delay other
+/// clients or `SIGTERM`, or corrupt `wire`.
+#[test]
+fn control_socket_survives_adversarial_clients_and_churn() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-control-stress");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let ctl_path = folder.join("wire.ctl");
+
+    let tcp_backend = tagged_server("CHURN");
+    let udp_backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_to = udp_backend.local_addr().unwrap();
+    let stop_udp = Arc::new(AtomicBool::new(false));
+    let stop_udp_bg = Arc::clone(&stop_udp);
+    udp_backend
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let udp_thread = thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        while !stop_udp_bg.load(Ordering::Relaxed) {
+            if let Ok((n, from)) = udp_backend.recv_from(&mut buf) {
+                let _ = udp_backend.send_to(&buf[..n].to_ascii_uppercase(), from);
+            }
+        }
+    });
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(cmd.arg("-q").arg("--control").arg(&ctl_path)).unwrap();
+    wait_for_path(&ctl_path);
+
+    // 1. Oversized (> 8192 byte) command lines (with and without `\n`) are
+    // rejected immediately and close only that client cleanly.
+    for suffix in ["\n", ""] {
+        let mut bad = UnixStream::connect(&ctl_path).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let big = format!("add {}{suffix}", "a".repeat(9_000));
+        bad.write_all(big.as_bytes()).unwrap();
+        bad.flush().unwrap();
+        let mut reply = String::new();
+        BufReader::new(&bad).read_line(&mut reply).unwrap();
+        assert!(
+            reply.contains("exceeds 8192 bytes"),
+            "unexpected oversized reply: {reply}"
+        );
+    }
+
+    // 2. Invalid UTF-8 produces an error line without killing the session.
+    {
+        let mut client = UnixStream::connect(&ctl_path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(b"add \xff\xfe\n").unwrap();
+        client.flush().unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut reply = String::new();
+        reader.read_line(&mut reply).unwrap();
+        assert!(
+            reply.contains("valid UTF-8"),
+            "unexpected utf-8 reply: {reply}"
+        );
+        assert_eq!(ask_control(&mut reader, &mut client, "list"), "ok 0\n");
+    }
+
+    // 3. Silent and partial-line stalled clients never delay another client or SIGTERM.
+    let stalled_silent = UnixStream::connect(&ctl_path).unwrap();
+    let mut stalled_partial = UnixStream::connect(&ctl_path).unwrap();
+    stalled_partial.write_all(b"add unfinished").unwrap();
+    stalled_partial.flush().unwrap();
+    thread::sleep(Duration::from_millis(20));
+    {
+        let started = Instant::now();
+        let mut next = UnixStream::connect(&ctl_path).unwrap();
+        next.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(next.try_clone().unwrap());
+        assert_eq!(ask_control(&mut reader, &mut next, "list"), "ok 0\n");
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(500),
+            "stalled clients must not block other control clients, waited {waited:?}"
+        );
+    }
+
+    // 4. Rapid add/traffic/stats/drop churn (TCP and UDP) under concurrent hits.
+    {
+        let mut ctl = UnixStream::connect(&ctl_path).unwrap();
+        ctl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(ctl.try_clone().unwrap());
+
+        for round in 0..16 {
+            let name = format!("f{round}");
+            if round % 2 == 0 {
+                let added = ask_control(
+                    &mut reader,
+                    &mut ctl,
+                    &format!("add {name} listen=127.0.0.1:0 to={tcp_backend}"),
+                );
+                let place = added
+                    .strip_prefix(&format!("ok {name} "))
+                    .expect(&added)
+                    .trim()
+                    .to_owned();
+                let addr: std::net::SocketAddr = place.parse().unwrap();
+                assert_eq!(ping(&place), "CHURN:ping");
+                // Hammer concurrently while dropping to verify no shutdown race.
+                let stop_hammer = Arc::new(AtomicBool::new(false));
+                let stop_h = Arc::clone(&stop_hammer);
+                let hammer = thread::spawn(move || {
+                    while !stop_h.load(Ordering::Relaxed) {
+                        if let Ok(mut c) =
+                            TcpStream::connect_timeout(&addr, Duration::from_millis(20))
+                        {
+                            let _ = c.write_all(b"ping");
+                        }
+                    }
+                });
+                thread::sleep(Duration::from_millis(5));
+                assert_eq!(
+                    ask_control(&mut reader, &mut ctl, &format!("drop {name}")),
+                    format!("ok {name}\n")
+                );
+                stop_hammer.store(true, Ordering::Relaxed);
+                hammer.join().unwrap();
+            } else {
+                let added = ask_control(
+                    &mut reader,
+                    &mut ctl,
+                    &format!("add {name} listen=127.0.0.1:0 to={udp_to} protocol=udp idle=2s"),
+                );
+                let place = added
+                    .strip_prefix(&format!("ok {name} "))
+                    .expect(&added)
+                    .trim()
+                    .strip_suffix("/udp")
+                    .expect(&added)
+                    .to_owned();
+                let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+                sender.connect(&place).unwrap();
+                sender
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                sender.send(b"yo").unwrap();
+                let mut buf = [0u8; 16];
+                let n = sender.recv(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"YO");
+                assert_eq!(
+                    ask_control(&mut reader, &mut ctl, &format!("drop {name}")),
+                    format!("ok {name}\n")
+                );
+            }
+        }
+        assert_eq!(ask_control(&mut reader, &mut ctl, "list"), "ok 0\n");
+    }
+
+    // SIGTERM still completes immediately even while stalled clients remain connected.
+    let term_started = Instant::now();
+    forward.terminate();
+    let (status, stderr) = forward.ended().expect("exits cleanly");
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(
+        term_started.elapsed() < Duration::from_millis(500),
+        "SIGTERM delayed by stalled control clients: {:?}",
+        term_started.elapsed()
+    );
+    drop((stalled_silent, stalled_partial));
+    assert!(!ctl_path.exists());
+
+    stop_udp.store(true, Ordering::Relaxed);
+    udp_thread.join().unwrap();
+}
