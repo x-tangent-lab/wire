@@ -1,9 +1,11 @@
-//! UDP: serves a socket on a single `epoll` loop, and joins the datagrams
-//! of each sender to the socket that the caller's function opens for them.
+//! UDP: serves a socket on a single `epoll` loop with `recvmmsg(2)` batching,
+//! and joins the datagrams of each sender to the socket that the caller's
+//! function opens for them.
 //!
 //! UDP has no connections, so one is made of all the datagrams that one
 //! sender writes to one address of the socket. It starts with the first of
-//! them, and ends when neither side has sent anything for a while.
+//! them, and ends when neither side has sent anything for a while, or when
+//! a per-connection lifetime or byte limit is reached.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -17,27 +19,27 @@ use rustix::buffer::spare_capacity;
 use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
 use rustix::io::Errno;
 
-use crate::datagram::{self, Received};
-use crate::idle::{self, Idle};
+use crate::bridge::WAKE;
+use crate::datagram::{self, LONGEST, RecvBatch};
+use crate::idle::{self, Deadlines};
+use crate::socket;
 use crate::workers::Workers;
-use crate::{OnEnd, Serving, Wake};
-
-/// More bytes than a datagram of UDP can carry.
-const LONGEST: usize = 65536;
+use crate::{Counters, OnEnd, Serving, Wake};
 
 /// How many datagrams of a sender are kept while the caller's function has
 /// not joined its connection yet. The ones that come beyond are lost.
 const KEPT: usize = 64;
 
-/// Token for the `eventfd` that wakes the `epoll` loop.
-const WAKE: u64 = 0;
-
 /// Token for the served UDP socket.
 const SOCKET: u64 = 1;
 
-/// Maximum datagrams read from one socket per `epoll` event before yielding
-/// to other ready sockets.
-const DATAGRAM_BATCH: usize = 64;
+/// Maximum `recvmmsg` batches pulled per `epoll` event before yielding to
+/// destination reply sockets.
+const INCOMING_ROUNDS: usize = 4;
+
+/// Maximum reply datagrams read from one destination socket per `epoll`
+/// event.
+const REPLY_BATCH: usize = 64;
 
 /// Maximum `epoll` events pulled per wait call.
 const EVENT_BATCH: usize = 64;
@@ -48,6 +50,18 @@ const SOCKET_PAUSE: Duration = Duration::from_millis(50);
 /// Who a connection is with: the sender, and the address of the socket that
 /// it writes to.
 type Ends = (SocketAddr, Option<IpAddr>);
+
+/// Binds a UDP socket with `SO_REUSEADDR` and `SO_REUSEPORT` so multiple
+/// independent [`Serving`] loops can share one port across cores.
+pub fn bind_reuseport(addr: SocketAddr) -> io::Result<UdpSocket> {
+    socket::bind_udp_reuseport(addr)
+}
+
+/// Opens a UDP socket bound to local IP `source` (ephemeral port) and
+/// connected to `target`.
+pub fn connect_from(source: IpAddr, target: SocketAddr) -> io::Result<UdpSocket> {
+    socket::connect_udp_from(source, target)
+}
 
 /// The datagrams of one sender, which the caller's function decides what to
 /// do with.
@@ -61,6 +75,9 @@ pub struct Connection {
     number: u64,
     ends: Ends,
     first: Vec<u8>,
+    idle: Option<Duration>,
+    max_duration: Option<Duration>,
+    max_bytes: Option<u64>,
     on_end: Option<OnEnd>,
     inbox: Arc<Inbox>,
     handed_off: bool,
@@ -100,6 +117,26 @@ impl Connection {
         &self.first
     }
 
+    /// Overrides the server's quiet time for this UDP connection once joined.
+    pub fn idle(mut self, idle: Duration) -> Self {
+        self.idle = Some(idle);
+        self
+    }
+
+    /// Sets a hard lifetime limit for this UDP connection once joined, even
+    /// while datagrams continue to flow.
+    pub fn max_duration(mut self, limit: Duration) -> Self {
+        self.max_duration = Some(limit);
+        self
+    }
+
+    /// Caps total cumulative bytes carried across both directions. A
+    /// datagram that would exceed the cap is dropped and ends the session.
+    pub fn max_bytes(mut self, limit: u64) -> Self {
+        self.max_bytes = Some(limit);
+        self
+    }
+
     /// Registers a function to run once the joined connection has ended,
     /// with the bytes that went to the destination and the bytes that came
     /// back.
@@ -121,6 +158,9 @@ impl Connection {
         self.inbox.push(Command::Join {
             id: self.number,
             destination,
+            idle: self.idle,
+            max_duration: self.max_duration,
+            max_bytes: self.max_bytes,
             on_end: self.on_end.take(),
         });
     }
@@ -138,9 +178,10 @@ impl Drop for Connection {
 /// to `each`, as one connection, on a cached worker thread.
 ///
 /// The socket may be in any network. A connection that is joined ends when
-/// neither side has sent anything for `idle`. No more than
-/// `max_connections` are served at the same time: the datagrams of a sender
-/// that finds no room are lost until one of them has ended.
+/// neither side has sent anything for `idle` (unless overridden per
+/// connection). No more than `max_connections` are served at the same time:
+/// the datagrams of a sender that finds no room are lost until one of them
+/// has ended.
 pub fn serve(
     socket: UdpSocket,
     max_connections: usize,
@@ -158,8 +199,10 @@ pub fn serve(
     if socket_armed {
         epoll::add(&epoll, &socket, EventData::new_u64(SOCKET), EventFlags::IN)?;
     }
+    let counters = Arc::new(Counters::default());
     let loop_wake = Arc::clone(&wake);
-    Serving::spawn(wake, move || {
+    let loop_counters = Arc::clone(&counters);
+    Serving::spawn(wake, counters, move || {
         let inbox = Arc::new(Inbox::new(Arc::clone(&loop_wake)));
         let workers = Workers::new(each);
         let mut engine = Engine {
@@ -168,12 +211,15 @@ pub fn serve(
             socket_armed,
             socket_resume: None,
             wake: loop_wake,
+            counters: loop_counters,
             max_connections,
+            default_idle: idle,
             next_id: 0,
-            idle: Idle::new(idle),
+            deadlines: Deadlines::new(),
             by_ends: HashMap::new(),
             sessions: HashMap::new(),
-            buffer: vec![0u8; LONGEST],
+            incoming: RecvBatch::new(),
+            reply_buf: vec![0u8; LONGEST],
             inbox,
             workers,
         };
@@ -185,6 +231,9 @@ enum Command {
     Join {
         id: u64,
         destination: UdpSocket,
+        idle: Option<Duration>,
+        max_duration: Option<Duration>,
+        max_bytes: Option<u64>,
         on_end: Option<OnEnd>,
     },
     Closed(u64),
@@ -230,6 +279,9 @@ enum State {
         dest: UdpSocket,
         sent: u64,
         received: u64,
+        idle: Duration,
+        hard_deadline: Option<Instant>,
+        max_bytes: Option<u64>,
         last: Instant,
         on_end: Option<OnEnd>,
     },
@@ -241,12 +293,15 @@ struct Engine<F> {
     socket_armed: bool,
     socket_resume: Option<Instant>,
     wake: Arc<Wake>,
+    counters: Arc<Counters>,
     max_connections: usize,
+    default_idle: Duration,
     next_id: u64,
-    idle: Idle,
+    deadlines: Deadlines,
     by_ends: HashMap<Ends, u64>,
     sessions: HashMap<u64, Session>,
-    buffer: Vec<u8>,
+    incoming: RecvBatch,
+    reply_buf: Vec<u8>,
     inbox: Arc<Inbox>,
     workers: Workers<Connection, F>,
 }
@@ -261,7 +316,16 @@ where
         while !self.wake.is_stopped() {
             let now = Instant::now();
             self.resume_socket_if_due(now);
-            self.expire_idle(now);
+            self.expire_deadlines(now);
+            if self.wake.is_draining() {
+                self.process_inbox(&mut commands);
+                if self.sessions.is_empty() {
+                    break;
+                }
+                if self.wake.drain_deadline().is_some_and(|d| now >= d) {
+                    break;
+                }
+            }
             let timeout = self.next_timeout(now);
             let spec = idle::timespec(timeout);
             events.clear();
@@ -274,7 +338,7 @@ where
             for event in events.drain(..) {
                 match event.data.u64() {
                     WAKE => {
-                        self.wake.drain();
+                        self.wake.drain_events();
                         if self.wake.is_stopped() {
                             break;
                         }
@@ -292,8 +356,16 @@ where
         let resume = self
             .socket_resume
             .map(|at| at.saturating_duration_since(now));
-        let quiet = self.idle.next_timeout(now);
-        idle::earlier(resume, quiet)
+        let drain = self
+            .wake
+            .is_draining()
+            .then(|| self.wake.drain_deadline())
+            .flatten()
+            .map(|at| at.saturating_duration_since(now));
+        idle::earlier(
+            idle::earlier(resume, drain),
+            self.deadlines.next_timeout(now),
+        )
     }
 
     fn resume_socket_if_due(&mut self, now: Instant) {
@@ -317,62 +389,13 @@ where
     }
 
     fn receive_incoming(&mut self) {
-        for _ in 0..DATAGRAM_BATCH {
+        let mut hit_limit: Vec<u64> = Vec::new();
+        for _ in 0..INCOMING_ROUNDS {
             let Some(socket) = self.socket.as_ref() else {
                 return;
             };
-            match datagram::receive(socket, &mut self.buffer) {
-                Ok(Received { length, from, to }) => {
-                    let ends = (from, to);
-                    let datagram = self.buffer.get(..length).unwrap_or_default();
-                    if let Some(&id) = self.by_ends.get(&ends) {
-                        if let Some(session) = self.sessions.get_mut(&id) {
-                            match &mut session.state {
-                                State::Pending(kept) if kept.len() < KEPT => {
-                                    kept.push(datagram.to_vec());
-                                }
-                                State::Pending(_) => {}
-                                State::Open {
-                                    dest, sent, last, ..
-                                } => {
-                                    if send_to_dest(dest, datagram).is_ok() {
-                                        *sent += datagram.len() as u64;
-                                    }
-                                    // A sender that goes on writing keeps its connection.
-                                    *last = Instant::now();
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if self.sessions.len() >= self.max_connections {
-                        continue;
-                    }
-                    self.next_id += 1;
-                    let id = self.next_id;
-                    let first = datagram.to_vec();
-                    let connection = Connection {
-                        number: id,
-                        ends,
-                        first: first.clone(),
-                        on_end: None,
-                        inbox: Arc::clone(&self.inbox),
-                        handed_off: false,
-                    };
-                    self.by_ends.insert(ends, id);
-                    self.sessions.insert(
-                        id,
-                        Session {
-                            ends,
-                            state: State::Pending(vec![first]),
-                        },
-                    );
-                    if !self.workers.submit(connection) {
-                        // No worker thread could be started, so the datagram is lost.
-                        self.by_ends.remove(&ends);
-                        self.sessions.remove(&id);
-                    }
-                }
+            let count = match self.incoming.receive(socket) {
+                Ok(n) => n,
                 Err(error) if not_now(&error) => break,
                 Err(_) => {
                     if let Some(socket) = self.socket.as_ref()
@@ -384,6 +407,91 @@ where
                     self.socket_resume = Some(Instant::now() + SOCKET_PAUSE);
                     break;
                 }
+            };
+            let draining = self.wake.is_draining();
+            for index in 0..count {
+                let Some((datagram, from, to)) = self.incoming.get(index) else {
+                    continue;
+                };
+                let ends = (from, to);
+                if let Some(&id) = self.by_ends.get(&ends) {
+                    if let Some(session) = self.sessions.get_mut(&id) {
+                        match &mut session.state {
+                            State::Pending(kept) if kept.len() < KEPT => {
+                                kept.push(datagram.to_vec());
+                            }
+                            State::Pending(_) => {}
+                            State::Open {
+                                dest,
+                                sent,
+                                received,
+                                max_bytes,
+                                last,
+                                ..
+                            } => {
+                                let len = datagram.len() as u64;
+                                if max_bytes.is_some_and(|cap| {
+                                    sent.saturating_add(*received).saturating_add(len) > cap
+                                }) {
+                                    hit_limit.push(id);
+                                    continue;
+                                }
+                                if send_to_dest(dest, datagram).is_ok() {
+                                    *sent += len;
+                                    self.counters.add_sent(len);
+                                    if max_bytes
+                                        .is_some_and(|cap| sent.saturating_add(*received) >= cap)
+                                    {
+                                        hit_limit.push(id);
+                                        continue;
+                                    }
+                                }
+                                // A sender that goes on writing keeps its connection.
+                                *last = Instant::now();
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if draining || self.sessions.len() >= self.max_connections {
+                    continue;
+                }
+                self.next_id += 1;
+                let id = self.next_id;
+                let first = datagram.to_vec();
+                let connection = Connection {
+                    number: id,
+                    ends,
+                    first: first.clone(),
+                    idle: None,
+                    max_duration: None,
+                    max_bytes: None,
+                    on_end: None,
+                    inbox: Arc::clone(&self.inbox),
+                    handed_off: false,
+                };
+                self.by_ends.insert(ends, id);
+                self.sessions.insert(
+                    id,
+                    Session {
+                        ends,
+                        state: State::Pending(vec![first]),
+                    },
+                );
+                if self.workers.submit(connection) {
+                    self.counters.inc_accepted();
+                    self.counters.inc_active();
+                } else {
+                    // No worker thread could be started, so the datagram is lost.
+                    self.by_ends.remove(&ends);
+                    self.sessions.remove(&id);
+                }
+            }
+            for id in hit_limit.drain(..) {
+                self.finish(id);
+            }
+            if count < datagram::BATCH {
+                break;
             }
         }
     }
@@ -396,28 +504,46 @@ where
                 Command::Closed(id) => {
                     if let Some(session) = self.sessions.remove(&id) {
                         self.by_ends.remove(&session.ends);
+                        self.counters.dec_active();
                     }
                 }
                 Command::Join {
                     id,
                     destination,
+                    idle,
+                    max_duration,
+                    max_bytes,
                     on_end,
-                } => self.on_join(id, destination, on_end),
+                } => self.on_join(id, destination, idle, max_duration, max_bytes, on_end),
             }
         }
     }
 
-    fn on_join(&mut self, id: u64, destination: UdpSocket, on_end: Option<OnEnd>) {
+    fn on_join(
+        &mut self,
+        id: u64,
+        destination: UdpSocket,
+        idle_override: Option<Duration>,
+        max_duration: Option<Duration>,
+        max_bytes: Option<u64>,
+        on_end: Option<OnEnd>,
+    ) {
         let Some(session) = self.sessions.get_mut(&id) else {
             if let Some(f) = on_end {
                 f(0, 0);
             }
             return;
         };
-        if destination.set_nonblocking(true).is_err() {
+        self.counters.inc_joined();
+        let idle = idle_override.unwrap_or(self.default_idle);
+        if max_bytes == Some(0)
+            || max_duration.is_some_and(|d| d.is_zero())
+            || destination.set_nonblocking(true).is_err()
+        {
             let ends = session.ends;
             self.sessions.remove(&id);
             self.by_ends.remove(&ends);
+            self.counters.dec_active();
             if let Some(f) = on_end {
                 f(0, 0);
             }
@@ -426,17 +552,29 @@ where
         // Flush buffered datagrams right here on the `epoll` thread before
         // accepting live datagrams into `State::Open`, preserving arrival order.
         let mut sent = 0u64;
+        let mut capped = false;
         if let State::Pending(kept) = &mut session.state {
             for datagram in kept.drain(..) {
+                let len = datagram.len() as u64;
+                if max_bytes.is_some_and(|cap| sent.saturating_add(len) > cap) {
+                    capped = true;
+                    break;
+                }
                 if send_to_dest(&destination, &datagram).is_ok() {
-                    sent += datagram.len() as u64;
+                    sent += len;
+                    self.counters.add_sent(len);
+                    if max_bytes.is_some_and(|cap| sent >= cap) {
+                        capped = true;
+                        break;
+                    }
                 }
             }
         }
-        if self.idle.limit().is_zero() {
+        if capped || idle.is_zero() {
             let ends = session.ends;
             self.sessions.remove(&id);
             self.by_ends.remove(&ends);
+            self.counters.dec_active();
             if let Some(f) = on_end {
                 f(sent, 0);
             }
@@ -453,42 +591,63 @@ where
             let ends = session.ends;
             self.sessions.remove(&id);
             self.by_ends.remove(&ends);
+            self.counters.dec_active();
             if let Some(f) = on_end {
                 f(sent, 0);
             }
             return;
         }
         let now = Instant::now();
+        let hard_deadline = max_duration.and_then(|limit| now.checked_add(limit));
         session.state = State::Open {
             dest: destination,
             sent,
             received: 0,
+            idle,
+            hard_deadline,
+            max_bytes,
             last: now,
             on_end,
         };
-        self.idle.schedule(id, now);
+        if let Some(deadline) = idle::next_deadline(Some(idle), now, hard_deadline) {
+            self.deadlines.schedule(id, deadline);
+        }
     }
 
     fn receive_answer(&mut self, id: u64) {
         let Some(socket) = self.socket.as_ref() else {
             return;
         };
-        let mut failed = false;
+        let mut end_session = false;
         if let Some(session) = self.sessions.get_mut(&id)
             && let State::Open {
                 dest,
+                sent,
                 received,
+                max_bytes,
                 last,
                 ..
             } = &mut session.state
         {
             let (from, to) = session.ends;
-            for _ in 0..DATAGRAM_BATCH {
-                match dest.recv(&mut self.buffer) {
+            for _ in 0..REPLY_BATCH {
+                match dest.recv(&mut self.reply_buf) {
                     Ok(length) => {
-                        let answer = self.buffer.get(..length).unwrap_or_default();
+                        let len = length as u64;
+                        if max_bytes.is_some_and(|cap| {
+                            sent.saturating_add(*received).saturating_add(len) > cap
+                        }) {
+                            end_session = true;
+                            break;
+                        }
+                        let answer = self.reply_buf.get(..length).unwrap_or_default();
                         if datagram::send(socket, answer, from, to).is_ok() {
-                            *received += length as u64;
+                            *received += len;
+                            self.counters.add_received(len);
+                            if max_bytes.is_some_and(|cap| sent.saturating_add(*received) >= cap) {
+                                end_session = true;
+                                break;
+                            }
                         }
                         *last = Instant::now();
                     }
@@ -496,24 +655,29 @@ where
                     // The network's word on an earlier datagram ends nothing.
                     Err(error) if network_word(&error) => {}
                     Err(_) => {
-                        failed = true;
+                        end_session = true;
                         break;
                     }
                 }
             }
         }
-        if failed {
+        if end_session {
             self.finish(id);
         }
     }
 
-    fn expire_idle(&mut self, now: Instant) {
+    fn expire_deadlines(&mut self, now: Instant) {
         let mut expired = Vec::new();
         let sessions = &self.sessions;
-        self.idle.expire(
+        self.deadlines.expire(
             now,
             |id| match sessions.get(&id).map(|session| &session.state) {
-                Some(State::Open { last, .. }) => Some(*last),
+                Some(State::Open {
+                    idle,
+                    last,
+                    hard_deadline,
+                    ..
+                }) => idle::next_deadline(Some(*idle), *last, *hard_deadline),
                 _ => None,
             },
             |id| expired.push(id),
@@ -528,6 +692,7 @@ where
             return;
         };
         self.by_ends.remove(&session.ends);
+        self.counters.dec_active();
         let ended = match session.state {
             State::Open {
                 dest,
@@ -543,7 +708,7 @@ where
             State::Pending(_) => None,
         };
         let sessions = &self.sessions;
-        self.idle
+        self.deadlines
             .compact(sessions.len(), |id| sessions.contains_key(&id));
         if let Some((sent, received, Some(f))) = ended {
             f(sent, received);

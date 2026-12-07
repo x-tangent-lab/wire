@@ -1,4 +1,5 @@
-//! One datagram of a UDP socket, with the local address it was sent to.
+//! Batched UDP datagram reception (`recvmmsg`) and sending (`sendmsg`) with
+//! local-address tracking (`IP_PKTINFO` / `IPV6_RECVPKTINFO`).
 //!
 //! A socket that is bound to every address of a machine receives datagrams
 //! for each of them. Its answer has to leave from the address that the
@@ -8,23 +9,94 @@
 
 use std::io;
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::ptr;
+
+use crate::socket;
+
+/// More bytes than a datagram of UDP can carry.
+pub(crate) const LONGEST: usize = 65536;
+
+/// Maximum datagrams pulled in one `recvmmsg(2)` call.
+pub(crate) const BATCH: usize = 16;
 
 /// Room for the message that carries a local address, of either family,
 /// aligned as its header has to be.
 #[repr(C, align(8))]
+#[derive(Clone, Copy)]
 struct Control([u8; 64]);
 
-/// One datagram that a socket received.
-pub(crate) struct Received {
-    /// How many bytes it has.
-    pub length: usize,
-    /// Who sent it.
-    pub from: SocketAddr,
-    /// The address of the socket that it was sent to, when the system says.
-    pub to: Option<IpAddr>,
+/// Pre-allocated buffers for receiving up to [`BATCH`] datagrams with their
+/// local destination addresses in a single `recvmmsg(2)` syscall.
+pub(crate) struct RecvBatch {
+    data: Vec<u8>,
+    names: Vec<libc::sockaddr_storage>,
+    controls: Vec<Control>,
+    iovecs: Vec<libc::iovec>,
+    headers: Vec<libc::mmsghdr>,
+}
+
+impl RecvBatch {
+    pub(crate) fn new() -> RecvBatch {
+        // SAFETY: `sockaddr_storage`, `iovec`, and `mmsghdr` are plain C POD
+        // structs for which zero is a valid representation.
+        let names = vec![unsafe { mem::zeroed() }; BATCH];
+        let iovecs = vec![unsafe { mem::zeroed() }; BATCH];
+        let headers = vec![unsafe { mem::zeroed() }; BATCH];
+        RecvBatch {
+            data: vec![0u8; BATCH * LONGEST],
+            names,
+            controls: vec![Control([0; 64]); BATCH],
+            iovecs,
+            headers,
+        }
+    }
+
+    /// Receives up to [`BATCH`] ready datagrams without blocking, returning
+    /// how many arrived.
+    pub(crate) fn receive(&mut self, socket: &UdpSocket) -> io::Result<usize> {
+        let base_data = self.data.as_mut_ptr();
+        for i in 0..BATCH {
+            // SAFETY: `i * LONGEST` stays within `self.data` (`BATCH * LONGEST`).
+            self.iovecs[i] = libc::iovec {
+                iov_base: unsafe { base_data.add(i * LONGEST) }.cast(),
+                iov_len: LONGEST,
+            };
+            let hdr = &mut self.headers[i].msg_hdr;
+            hdr.msg_name = ptr::from_mut(&mut self.names[i]).cast();
+            hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            hdr.msg_iov = ptr::from_mut(&mut self.iovecs[i]);
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = self.controls[i].0.as_mut_ptr().cast();
+            hdr.msg_controllen = self.controls[i].0.len();
+            hdr.msg_flags = 0;
+            self.headers[i].msg_len = 0;
+        }
+        // SAFETY: every header points into `self.data`, `self.names`,
+        // `self.iovecs`, and `self.controls`, all live for the whole call.
+        let count = unsafe {
+            libc::recvmmsg(
+                socket.as_raw_fd(),
+                self.headers.as_mut_ptr(),
+                BATCH as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                ptr::null_mut(),
+            )
+        };
+        usize::try_from(count).map_err(|_| io::Error::last_os_error())
+    }
+
+    /// Reads the `index`-th datagram from the most recent [`receive`](Self::receive).
+    pub(crate) fn get(&self, index: usize) -> Option<(&[u8], SocketAddr, Option<IpAddr>)> {
+        let mmsg = self.headers.get(index)?;
+        let length = (mmsg.msg_len as usize).min(LONGEST);
+        let start = index * LONGEST;
+        let payload = self.data.get(start..start + length)?;
+        let from = socket::socket_addr(&self.names[index])?;
+        let to = extract_local_address(&mmsg.msg_hdr);
+        Some((payload, from, to))
+    }
 }
 
 /// Makes a socket say, with each datagram it receives, which local address
@@ -52,41 +124,18 @@ pub(crate) fn say_local_address(socket: &UdpSocket) -> io::Result<()> {
     }
 }
 
-/// Receives one datagram into `buffer`, without waiting on a socket that
-/// does not wait.
-pub(crate) fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<Received> {
-    // SAFETY: every field of these two is a number or a pointer, for which
-    // zero is a value.
-    let mut name: libc::sockaddr_storage = unsafe { mem::zeroed() };
-    let mut message: libc::msghdr = unsafe { mem::zeroed() };
-    let mut control = Control([0; 64]);
-    let mut piece = libc::iovec {
-        iov_base: buffer.as_mut_ptr().cast(),
-        iov_len: buffer.len(),
-    };
-    message.msg_name = ptr::from_mut(&mut name).cast();
-    message.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    message.msg_iov = &raw mut piece;
-    message.msg_iovlen = 1;
-    message.msg_control = control.0.as_mut_ptr().cast();
-    message.msg_controllen = control.0.len();
-    // SAFETY: the message points at `name`, `buffer` and `control`, which
-    // live through the call, with the sizes they have.
-    let length = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) };
-    let length = usize::try_from(length).map_err(|_| io::Error::last_os_error())?;
-
+/// Extracts `IP_PKTINFO` or `IPV6_PKTINFO` from a populated `msghdr`.
+fn extract_local_address(message: &libc::msghdr) -> Option<IpAddr> {
     let mut to = None;
-    // SAFETY: the system filled `control` up to the length it set, and these
-    // macros walk the headers it wrote there. What a header carries is read
-    // as bytes, since it may not be aligned.
+    // SAFETY: the kernel wrote control headers up to `msg_controllen`, and
+    // `CMSG_FIRSTHDR`/`CMSG_NXTHDR` walk them within bounds.
     unsafe {
-        let mut header = libc::CMSG_FIRSTHDR(&raw const message);
+        let mut header = libc::CMSG_FIRSTHDR(ptr::from_ref(message));
         while !header.is_null() {
             let carried = libc::CMSG_DATA(header);
             match ((*header).cmsg_level, (*header).cmsg_type) {
                 (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
                     let about: libc::in_pktinfo = ptr::read_unaligned(carried.cast());
-                    // The address to answer from, in the order of the network.
                     let address = u32::from_be(about.ipi_spec_dst.s_addr);
                     to = Some(IpAddr::V4(Ipv4Addr::from(address)));
                 }
@@ -96,11 +145,10 @@ pub(crate) fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<Recei
                 }
                 _ => {}
             }
-            header = libc::CMSG_NXTHDR(&raw const message, header);
+            header = libc::CMSG_NXTHDR(ptr::from_ref(message), header);
         }
     }
-    let from = address(&name).ok_or(io::ErrorKind::InvalidData)?;
-    Ok(Received { length, from, to })
+    to
 }
 
 /// Sends one datagram to `to`, from this local address of the socket when
@@ -114,7 +162,7 @@ pub(crate) fn send(
     let Some(from) = from else {
         return socket.send_to(datagram, to);
     };
-    let (mut name, name_length) = raw(to);
+    let (mut name, name_length) = socket::raw_sockaddr(to);
     // SAFETY: every field is a number or a pointer, for which zero is a
     // value.
     let mut message: libc::msghdr = unsafe { mem::zeroed() };
@@ -162,58 +210,4 @@ pub(crate) fn send(
     // the datagram.
     let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const message, 0) };
     usize::try_from(sent).map_err(|_| io::Error::last_os_error())
-}
-
-/// An address as the system holds it, and how many bytes of it count.
-fn raw(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
-    // SAFETY: every field is a number, for which zero is a value.
-    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-    let length = match address {
-        SocketAddr::V4(address) => {
-            // SAFETY: as above.
-            let mut inside: libc::sockaddr_in = unsafe { mem::zeroed() };
-            inside.sin_family = libc::AF_INET as libc::sa_family_t;
-            inside.sin_port = address.port().to_be();
-            inside.sin_addr.s_addr = u32::from(*address.ip()).to_be();
-            // SAFETY: the storage is made to hold an address of any family.
-            unsafe { ptr::write(ptr::from_mut(&mut storage).cast(), inside) };
-            size_of::<libc::sockaddr_in>()
-        }
-        SocketAddr::V6(address) => {
-            // SAFETY: as above.
-            let mut inside: libc::sockaddr_in6 = unsafe { mem::zeroed() };
-            inside.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            inside.sin6_port = address.port().to_be();
-            inside.sin6_flowinfo = address.flowinfo();
-            inside.sin6_addr.s6_addr = address.ip().octets();
-            inside.sin6_scope_id = address.scope_id();
-            // SAFETY: the storage is made to hold an address of any family.
-            unsafe { ptr::write(ptr::from_mut(&mut storage).cast(), inside) };
-            size_of::<libc::sockaddr_in6>()
-        }
-    };
-    (storage, length as libc::socklen_t)
-}
-
-/// The address that the system wrote, or `None` for a family that is
-/// neither IPv4 nor IPv6.
-fn address(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
-    match libc::c_int::from(storage.ss_family) {
-        libc::AF_INET => {
-            // SAFETY: the family says which address the storage holds.
-            let inside: libc::sockaddr_in = unsafe { ptr::read(ptr::from_ref(storage).cast()) };
-            let host = Ipv4Addr::from(u32::from_be(inside.sin_addr.s_addr));
-            let port = u16::from_be(inside.sin_port);
-            Some(SocketAddr::V4(SocketAddrV4::new(host, port)))
-        }
-        libc::AF_INET6 => {
-            // SAFETY: the family says which address the storage holds.
-            let inside: libc::sockaddr_in6 = unsafe { ptr::read(ptr::from_ref(storage).cast()) };
-            let host = Ipv6Addr::from(inside.sin6_addr.s6_addr);
-            let port = u16::from_be(inside.sin6_port);
-            let (flow, scope) = (inside.sin6_flowinfo, inside.sin6_scope_id);
-            Some(SocketAddr::V6(SocketAddrV6::new(host, port, flow, scope)))
-        }
-        _ => None,
-    }
 }

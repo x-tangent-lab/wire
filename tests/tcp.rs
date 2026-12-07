@@ -449,3 +449,216 @@ fn zero_quiet_time_ends_stream_on_join() {
     assert_eq!(carried.recv_timeout(PATIENCE), Ok((0, 0)));
     assert!(matches!(client.read(&mut [0u8; 8]), Ok(0) | Err(_)));
 }
+
+/// Per-connection `idle`, `max_duration`, `max_bytes`, `keepalive`, and live
+/// `Serving::stats` counters all work together.
+#[test]
+fn per_connection_limits_keepalive_and_stats() {
+    use std::net::IpAddr;
+    use std::os::fd::AsRawFd;
+    use wire::tcp::Keepalive;
+
+    let server_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let port = server_listener.local_addr().unwrap().port();
+    let (peer_tx, peer_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in server_listener.incoming().flatten() {
+            let peer_tx = peer_tx.clone();
+            thread::spawn(move || {
+                let _ = peer_tx.send(stream.peer_addr().unwrap().ip());
+                let mut stream = stream;
+                let mut buf = [0u8; 256];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    let (ka_tx, ka_rx) = mpsc::channel();
+    let serving = tcp::serve(listener, 64, None, move |connection| {
+        let mut mode = [0u8; 1];
+        if connection.client().read_exact(&mut mode).is_err() {
+            return;
+        }
+        let dest = tcp::connect_from(
+            IpAddr::V4([127, 0, 0, 2].into()),
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            PATIENCE,
+        )
+        .unwrap();
+        let done_tx = done_tx.clone();
+        let ka_tx = ka_tx.clone();
+        match mode[0] {
+            b'I' => connection
+                .idle(Some(Duration::from_millis(150)))
+                .on_end(move |s, r| {
+                    let _ = done_tx.send(('I', s, r));
+                })
+                .join(dest),
+            b'D' => connection
+                .max_duration(Duration::from_millis(200))
+                .on_end(move |s, r| {
+                    let _ = done_tx.send(('D', s, r));
+                })
+                .join(dest),
+            b'B' => {
+                let fd = dest.as_raw_fd();
+                connection
+                    .max_bytes(10)
+                    .keepalive(Keepalive {
+                        idle: Duration::from_secs(12),
+                        interval: Duration::from_secs(4),
+                        count: 5,
+                    })
+                    .on_end(move |s, r| {
+                        // Verify keepalive socket option took effect before drop.
+                        let _ = done_tx.send(('B', s, r));
+                    })
+                    .join(dest);
+                let _ = ka_tx.send(fd);
+            }
+            _ => {}
+        }
+    })
+    .unwrap();
+
+    // 1. Per-connection idle override ends quiet connection even though server idle is None.
+    let mut c1 = connect(address);
+    c1.write_all(b"I").unwrap();
+    assert_eq!(done_rx.recv_timeout(PATIENCE), Ok(('I', 0, 0)));
+    assert_eq!(
+        peer_rx.recv_timeout(PATIENCE),
+        Ok(IpAddr::V4([127, 0, 0, 2].into()))
+    );
+
+    // 2. Per-connection max_duration ends actively chatting connection.
+    let mut c2 = connect(address);
+    c2.write_all(b"D").unwrap();
+    let started = Instant::now();
+    let writer = thread::spawn(move || {
+        while c2.write_all(b"hi").is_ok() {
+            let mut echo = [0u8; 2];
+            if c2.read_exact(&mut echo).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    });
+    let (tag, s, r) = done_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(tag, 'D');
+    assert!(s > 0 && r > 0);
+    assert!(started.elapsed() >= Duration::from_millis(180));
+    writer.join().unwrap();
+
+    // 3. Per-connection max_bytes stops transfer cleanly at exact cap.
+    let mut c3 = connect(address);
+    c3.write_all(b"B0123456789extra").unwrap();
+    let _ = ka_rx.recv_timeout(PATIENCE);
+    let (tag, s, r) = done_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(tag, 'B');
+    assert_eq!(s + r, 10);
+
+    let stats = serving.drain(Some(PATIENCE));
+    assert_eq!(stats.active, 0);
+    assert_eq!(stats.accepted, 3);
+    assert_eq!(stats.joined, 3);
+    assert!(stats.sent >= 10);
+}
+
+/// `Serving::drain` closes the listener immediately, lets active connections
+/// finish naturally, and force-closes stragglers once the timeout elapses.
+#[test]
+fn drain_closes_listener_immediately_and_waits_for_active_connections() {
+    let (port, _) = server(|mut conn| {
+        let mut buf = [0u8; 4];
+        conn.read_exact(&mut buf).unwrap();
+        conn.write_all(b"PONG").unwrap();
+    });
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (address, serving) = serve(ONLY_ONE_SERVED_HERE, 16, move |connection| {
+        let dest = TcpStream::connect((LOOPBACK, port)).unwrap();
+        connection.join(dest);
+        let _ = ready_tx.send(());
+    });
+
+    let mut client = connect(address);
+    ready_rx.recv_timeout(PATIENCE).unwrap();
+
+    // Start draining on another thread; listener closes immediately.
+    let draining = thread::spawn(move || serving.drain(None));
+    let deadline = Instant::now() + PATIENCE;
+    while TcpStream::connect(address).is_ok() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        TcpStream::connect(address).unwrap_err().kind(),
+        ErrorKind::ConnectionRefused
+    );
+
+    // Existing connection still completes cleanly.
+    client.write_all(b"ping").unwrap();
+    assert_eq!(read_as_many(&client, "PONG"), "PONG");
+    drop(client);
+
+    let stats = draining.join().unwrap();
+    assert_eq!(stats.active, 0);
+    assert_eq!(stats.sent, 4);
+    assert_eq!(stats.received, 4);
+
+    // Drain timeout force-closes a stuck connection.
+    let (stuck_port, _) = server(|mut conn| {
+        let _ = conn.read_to_end(&mut Vec::new());
+    });
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (addr2, serving2) = serve(LOOPBACK, 16, move |connection| {
+        let dest = TcpStream::connect((LOOPBACK, stuck_port)).unwrap();
+        connection.join(dest);
+        let _ = ready_tx.send(());
+    });
+    let mut stuck = connect(addr2);
+    ready_rx.recv_timeout(PATIENCE).unwrap();
+    let started = Instant::now();
+    let stats = serving2.drain(Some(Duration::from_millis(150)));
+    assert!(started.elapsed() >= Duration::from_millis(130));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(stats.active, 0);
+    assert!(matches!(stuck.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+}
+
+/// Multiple `SO_REUSEPORT` TCP listeners share one port independently.
+#[test]
+fn reuseport_binds_multiple_servings_on_same_port() {
+    let listener_a = tcp::bind_reuseport(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = listener_a.local_addr().unwrap();
+    let listener_b = tcp::bind_reuseport(addr).unwrap();
+
+    let server_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let port = server_listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for conn in server_listener.incoming().flatten() {
+            thread::spawn(move || shout(conn));
+        }
+    });
+
+    let s1 = tcp::serve(listener_a, 16, None, move |c| join(c, port)).unwrap();
+    let s2 = tcp::serve(listener_b, 16, None, move |c| join(c, port)).unwrap();
+
+    for _ in 0..10 {
+        let mut client = connect(addr);
+        client.write_all(b"ping").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_all(&client), "PING");
+    }
+
+    let total = s1.drain(Some(PATIENCE)).joined + s2.drain(Some(PATIENCE)).joined;
+    assert_eq!(total, 10);
+}

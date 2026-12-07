@@ -8,6 +8,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::Command;
+use std::sync::mpsc;
 use std::thread;
 
 use trial::Trial;
@@ -242,6 +243,31 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
             "`connect_limit` is for TCP",
         ),
         (
+            "keepalive-udp",
+            format!("{free}\n{to}\nprotocol = \"udp\"\nkeepalive = \"30s\"\n"),
+            "`keepalive` is for TCP",
+        ),
+        (
+            "workers-unix",
+            format!("[forwards.u]\nlisten = \"./command-never-created.sock\"\n{to}\nworkers = 2\n"),
+            "`workers` greater than 1",
+        ),
+        (
+            "source-unix",
+            format!("{free}\nto = \"/tmp/a.sock\"\nsource = \"127.0.0.2\"\n"),
+            "`source` requires a TCP or UDP destination",
+        ),
+        (
+            "vsock-udp",
+            format!("{free}\nto = \"vsock://1:9000\"\nprotocol = \"udp\"\n"),
+            "vsock socket carries a stream",
+        ),
+        (
+            "vsock-to-any",
+            format!("{free}\nto = \"vsock://any:0\"\n"),
+            "concrete vsock CID and port",
+        ),
+        (
             "taken",
             format!(
                 "[forwards.a]\nlisten = \"./command-never-created.sock\"\n{to}\n\n\
@@ -388,4 +414,99 @@ fn sigterm_ends_connections_removes_sockets_and_exits_zero() {
         "Unix socket should be removed on clean stop"
     );
     assert!(matches!(client.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+}
+
+/// `--format json`, `-q`/`--quiet`, `workers`, `source`, `keepalive`,
+/// `max_bytes`, and `--drain` all work from the CLI.
+#[test]
+fn json_format_quiet_workers_source_limits_and_drain() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = server.local_addr().unwrap();
+    let (peer_tx, peer_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for conn in server.incoming().flatten() {
+            let peer_tx = peer_tx.clone();
+            thread::spawn(move || {
+                let _ = peer_tx.send(conn.peer_addr().unwrap().ip());
+                let mut conn = conn;
+                let mut buf = [0u8; 64];
+                while let Ok(n) = conn.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if conn.write_all(&buf[..n].to_ascii_uppercase()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // 1. JSON format + workers=2 + source + keepalive + max_bytes + --drain.
+    let file = format!(
+        "[forwards.web]\nlisten = \"127.0.0.1:0\"\nto = \"{to}\"\n\
+         workers = 2\nsource = \"127.0.0.2\"\nkeepalive = \"30s\"\nmax_bytes = 8\n"
+    );
+    let forward = start("json", &file, &["--format", "json", "--drain", "2s"]);
+    let listening = forward.line().expect("listening json");
+    assert!(listening.contains(r#""event":"listening""#), "{listening}");
+    let place = listening
+        .split(r#""place":""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let mut client = TcpStream::connect(&place).unwrap();
+    client.write_all(b"ping").unwrap();
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"PING");
+    assert_eq!(
+        peer_rx.recv().unwrap(),
+        std::net::IpAddr::V4([127, 0, 0, 2].into())
+    );
+    let joined = forward.line().expect("joined json");
+    assert!(joined.contains(r#""event":"joined""#), "{joined}");
+    let ended = forward.line().expect("ended json");
+    assert!(
+        ended.contains(r#""event":"ended""#)
+            && ended.contains(r#""sent":4"#)
+            && ended.contains(r#""received":4"#),
+        "{ended}"
+    );
+
+    forward.terminate();
+    let (status, complaint) = forward.ended().expect("exits cleanly on drain");
+    assert_eq!(status, Some(0), "{complaint}");
+
+    // 2. `-q` suppresses all stdout lines while forwarding still works.
+    let quiet_server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let quiet_to = quiet_server.local_addr().unwrap();
+    thread::spawn(move || {
+        let (mut c, _) = quiet_server.accept().unwrap();
+        let mut b = [0u8; 4];
+        c.read_exact(&mut b).unwrap();
+        c.write_all(b"OK!!").unwrap();
+    });
+    let fixed_probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixed_addr = fixed_probe.local_addr().unwrap();
+    drop(fixed_probe);
+    let qfile = format!("[forwards.q]\nlisten = \"{fixed_addr}\"\nto = \"{quiet_to}\"\n");
+    let qforward = start("quiet", &qfile, &["-q"]);
+    let mut client = loop {
+        match TcpStream::connect(fixed_addr) {
+            Ok(c) => break c,
+            Err(_) => thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    client.write_all(b"ping").unwrap();
+    let mut got = [0u8; 4];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"OK!!");
+    qforward.terminate();
+    assert_eq!(qforward.line(), None);
+    assert_eq!(qforward.ended().unwrap().0, Some(0));
 }

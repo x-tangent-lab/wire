@@ -2,14 +2,30 @@
 //! the connection that the caller's function opens for it.
 
 use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
-use crate::{Serving, stream};
+pub use crate::socket::Keepalive;
+use crate::{Serving, socket, stream};
 
 /// A connection that the listening socket accepted, which the caller's
 /// function decides what to do with.
 pub type Connection = stream::Connection<TcpStream>;
+
+/// Binds a TCP listening socket with `SO_REUSEADDR` and `SO_REUSEPORT` so
+/// multiple independent [`Serving`] loops can share one port across cores.
+pub fn bind_reuseport(addr: SocketAddr) -> io::Result<TcpListener> {
+    socket::bind_tcp_reuseport(addr)
+}
+
+/// Connects to `target` from local IP `source` within `timeout`.
+pub fn connect_from(
+    source: IpAddr,
+    target: SocketAddr,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    socket::connect_tcp_from(source, target, timeout)
+}
 
 /// Serves `listener` on an `epoll` loop: gives each connection it accepts
 /// to `each`, on a cached worker thread.

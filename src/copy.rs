@@ -5,7 +5,8 @@
 //! backpressure, only the unwritten remainder spills into a per-direction
 //! pending buffer (the same buffer used for caller-supplied prefix bytes).
 //! Falls back transparently to `read`/`write` through one shared scratch
-//! buffer if the kernel rejects `splice`.
+//! buffer if the kernel rejects `splice`, and enforces optional byte limits
+//! cleanly without exceeding the cap.
 
 use std::io::{self, ErrorKind};
 use std::net::Shutdown;
@@ -29,12 +30,14 @@ const SPLICE_FLAGS: SpliceFlags = SpliceFlags::NONBLOCK.union(SpliceFlags::MOVE)
 /// Outcome of one non-blocking transfer or flush step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// Connection remains open; `written` says whether bytes reached `to`.
-    Open { written: bool },
+    /// Connection remains open; `written` is the bytes moved to `to`.
+    Open { written: u64 },
     /// This direction saw EOF and shut down `to` for writing.
-    Eof { written: bool },
+    Eof { written: u64 },
+    /// The connection reached its `max_bytes` cap and must end.
+    Limit { written: u64 },
     /// A socket failed; both sides of the connection must end.
-    Broken,
+    Broken { written: u64 },
 }
 
 /// Reusable pipe and scratch buffer owned by one `epoll` loop.
@@ -54,22 +57,35 @@ impl Pump {
         })
     }
 
-    /// Flushes any pending bytes in `half` to `to` without blocking.
-    pub(crate) fn flush(half: &mut Half, to: &dyn Carried) -> Step {
-        let mut written = false;
+    /// Flushes any pending bytes in `half` to `to` without blocking,
+    /// stopping cleanly if `budget` reaches zero.
+    pub(crate) fn flush(half: &mut Half, to: &dyn Carried, mut budget: Option<u64>) -> Step {
+        let mut written = 0u64;
         while half.offset < half.pending.len() {
-            match to.write_once(&half.pending[half.offset..]) {
-                Ok(0) => return Step::Broken,
+            let max_send = match budget {
+                Some(0) => return Step::Limit { written },
+                Some(left) => usize::try_from(left).unwrap_or(usize::MAX),
+                None => usize::MAX,
+            };
+            let end = half.pending.len().min(half.offset.saturating_add(max_send));
+            match to.write_once(&half.pending[half.offset..end]) {
+                Ok(0) => return Step::Broken { written },
                 Ok(n) => {
                     half.offset += n;
                     half.bytes += n as u64;
-                    written = true;
+                    written += n as u64;
+                    if let Some(left) = &mut budget {
+                        *left = left.saturating_sub(n as u64);
+                        if *left == 0 {
+                            return Step::Limit { written };
+                        }
+                    }
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     return Step::Open { written };
                 }
-                Err(_) => return Step::Broken,
+                Err(_) => return Step::Broken { written },
             }
         }
         half.clear_pending();
@@ -84,17 +100,23 @@ impl Pump {
         half: &mut Half,
         from: &dyn Carried,
         to: &dyn Carried,
+        mut budget: Option<u64>,
     ) -> Step {
-        let mut written = false;
+        let mut written = 0u64;
         let mut moved = 0usize;
         while moved < BUDGET {
+            let chunk_limit = match budget {
+                Some(0) => return Step::Limit { written },
+                Some(left) => CHUNK.min(usize::try_from(left).unwrap_or(CHUNK)),
+                None => CHUNK,
+            };
             if !half.no_splice {
                 match splice(
                     from.as_fd(),
                     None,
                     &self.pipe_write,
                     None,
-                    CHUNK,
+                    chunk_limit,
                     SPLICE_FLAGS,
                 ) {
                     Ok(0) => {
@@ -102,35 +124,46 @@ impl Pump {
                         half.eof = true;
                         return Step::Eof { written };
                     }
-                    Ok(in_pipe) => match self.drain_pipe_to(half, to, in_pipe, &mut moved) {
-                        PipeDrain::Done => {
-                            written = true;
-                            continue;
-                        }
-                        PipeDrain::Backpressured { sent_any } => {
-                            return Step::Open {
-                                written: written || sent_any,
-                            };
-                        }
-                        PipeDrain::Fallback { sent_any } => {
-                            written |= sent_any;
-                            if half.has_pending() {
+                    Ok(in_pipe) => {
+                        match self.drain_pipe_to(half, to, in_pipe, &mut moved, &mut budget) {
+                            PipeDrain::Done { sent } => {
+                                written += sent;
+                                if budget == Some(0) {
+                                    return Step::Limit { written };
+                                }
+                                continue;
+                            }
+                            PipeDrain::Backpressured { sent } => {
+                                written += sent;
                                 return Step::Open { written };
                             }
-                            continue;
+                            PipeDrain::Fallback { sent, limit } => {
+                                written += sent;
+                                if limit {
+                                    return Step::Limit { written };
+                                }
+                                if half.has_pending() {
+                                    return Step::Open { written };
+                                }
+                                continue;
+                            }
+                            PipeDrain::Broken { sent } => {
+                                return Step::Broken {
+                                    written: written + sent,
+                                };
+                            }
                         }
-                        PipeDrain::Broken => return Step::Broken,
-                    },
+                    }
                     Err(Errno::INTR) => continue,
                     Err(Errno::AGAIN) => return Step::Open { written },
                     Err(Errno::INVAL | Errno::OPNOTSUPP) => {
                         half.no_splice = true;
                     }
-                    Err(_) => return Step::Broken,
+                    Err(_) => return Step::Broken { written },
                 }
             }
             // Fallback: read into the shared scratch buffer, write to `to`.
-            match from.read_once(&mut self.scratch) {
+            match from.read_once(&mut self.scratch[..chunk_limit]) {
                 Ok(0) => {
                     to.end(Shutdown::Write);
                     half.eof = true;
@@ -140,12 +173,18 @@ impl Pump {
                     let mut pos = 0;
                     while pos < n {
                         match to.write_once(&self.scratch[pos..n]) {
-                            Ok(0) => return Step::Broken,
+                            Ok(0) => return Step::Broken { written },
                             Ok(sent) => {
                                 pos += sent;
                                 half.bytes += sent as u64;
                                 moved += sent;
-                                written = true;
+                                written += sent as u64;
+                                if let Some(left) = &mut budget {
+                                    *left = left.saturating_sub(sent as u64);
+                                    if *left == 0 {
+                                        return Step::Limit { written };
+                                    }
+                                }
                             }
                             Err(error) if error.kind() == ErrorKind::Interrupted => {}
                             Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -153,7 +192,7 @@ impl Pump {
                                 half.offset = 0;
                                 return Step::Open { written };
                             }
-                            Err(_) => return Step::Broken,
+                            Err(_) => return Step::Broken { written },
                         }
                     }
                 }
@@ -161,7 +200,7 @@ impl Pump {
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     return Step::Open { written };
                 }
-                Err(_) => return Step::Broken,
+                Err(_) => return Step::Broken { written },
             }
         }
         Step::Open { written }
@@ -175,8 +214,9 @@ impl Pump {
         to: &dyn Carried,
         mut in_pipe: usize,
         moved: &mut usize,
+        budget: &mut Option<u64>,
     ) -> PipeDrain {
-        let mut sent_any = false;
+        let mut sent_total = 0u64;
         while in_pipe > 0 {
             match splice(
                 &self.pipe_read,
@@ -188,40 +228,58 @@ impl Pump {
             ) {
                 Ok(0) => {
                     self.discard_pipe(in_pipe);
-                    return PipeDrain::Broken;
+                    return PipeDrain::Broken { sent: sent_total };
                 }
                 Ok(sent) => {
                     in_pipe -= sent;
                     half.bytes += sent as u64;
                     *moved += sent;
-                    sent_any = true;
+                    sent_total += sent as u64;
+                    if let Some(left) = budget {
+                        *left = left.saturating_sub(sent as u64);
+                    }
                 }
                 Err(Errno::INTR) => {}
                 Err(Errno::AGAIN) => {
                     if !self.spill_pipe(half, in_pipe) {
-                        return PipeDrain::Broken;
+                        return PipeDrain::Broken { sent: sent_total };
                     }
-                    return PipeDrain::Backpressured { sent_any };
+                    return PipeDrain::Backpressured { sent: sent_total };
                 }
                 Err(Errno::INVAL | Errno::OPNOTSUPP) => {
                     half.no_splice = true;
                     if !self.spill_pipe(half, in_pipe) {
-                        return PipeDrain::Broken;
+                        return PipeDrain::Broken { sent: sent_total };
                     }
-                    return match Pump::flush(half, to) {
-                        Step::Open { written } => PipeDrain::Fallback {
-                            sent_any: sent_any || written,
+                    return match Pump::flush(half, to, *budget) {
+                        Step::Open { written } | Step::Eof { written } => {
+                            if let Some(left) = budget {
+                                *left = left.saturating_sub(written);
+                            }
+                            PipeDrain::Fallback {
+                                sent: sent_total + written,
+                                limit: false,
+                            }
+                        }
+                        Step::Limit { written } => {
+                            *budget = Some(0);
+                            PipeDrain::Fallback {
+                                sent: sent_total + written,
+                                limit: true,
+                            }
+                        }
+                        Step::Broken { written } => PipeDrain::Broken {
+                            sent: sent_total + written,
                         },
-                        Step::Eof { .. } | Step::Broken => PipeDrain::Broken,
                     };
                 }
                 Err(_) => {
                     self.discard_pipe(in_pipe);
-                    return PipeDrain::Broken;
+                    return PipeDrain::Broken { sent: sent_total };
                 }
             }
         }
-        PipeDrain::Done
+        PipeDrain::Done { sent: sent_total }
     }
 
     /// Drains `remaining` bytes from the shared pipe into `half.pending`.
@@ -259,10 +317,10 @@ impl Pump {
 }
 
 enum PipeDrain {
-    Done,
-    Backpressured { sent_any: bool },
-    Fallback { sent_any: bool },
-    Broken,
+    Done { sent: u64 },
+    Backpressured { sent: u64 },
+    Fallback { sent: u64, limit: bool },
+    Broken { sent: u64 },
 }
 
 /// Transfer state for one direction of a joined stream.
