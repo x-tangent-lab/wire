@@ -417,7 +417,6 @@ where
     }
 
     fn receive_incoming(&mut self) {
-        let mut hit_limit: Vec<u64> = Vec::new();
         for _ in 0..INCOMING_ROUNDS {
             let Some(socket) = self.socket.as_ref() else {
                 return;
@@ -444,6 +443,7 @@ where
                 };
                 let ends = (from, to);
                 if let Some(&id) = self.by_ends.get(&ends) {
+                    let mut reached_limit = false;
                     if let Some(session) = self.sessions.get_mut(&id) {
                         match &mut session.state {
                             State::Pending(kept) if kept.len() < KEPT => {
@@ -462,23 +462,25 @@ where
                                 if max_bytes.is_some_and(|cap| {
                                     sent.saturating_add(*received).saturating_add(len) > cap
                                 }) {
-                                    hit_limit.push(id);
-                                    continue;
-                                }
-                                if send_to_dest(dest, datagram).is_ok() {
-                                    *sent += len;
-                                    self.counters.add_sent(len);
-                                    if max_bytes
-                                        .is_some_and(|cap| sent.saturating_add(*received) >= cap)
-                                    {
-                                        hit_limit.push(id);
-                                        continue;
+                                    reached_limit = true;
+                                } else {
+                                    if send_to_dest(dest, datagram).is_ok() {
+                                        *sent += len;
+                                        self.counters.add_sent(len);
+                                        if max_bytes.is_some_and(|cap| {
+                                            sent.saturating_add(*received) >= cap
+                                        }) {
+                                            reached_limit = true;
+                                        }
                                     }
+                                    // A sender that goes on writing keeps its connection.
+                                    *last = Instant::now();
                                 }
-                                // A sender that goes on writing keeps its connection.
-                                *last = Instant::now();
                             }
                         }
+                    }
+                    if reached_limit {
+                        self.finish(id, EndReason::MaxBytes);
                     }
                     continue;
                 }
@@ -525,9 +527,6 @@ where
                         drop(connection);
                     }
                 }
-            }
-            for id in hit_limit.drain(..) {
-                self.finish(id, EndReason::MaxBytes);
             }
             if count < datagram::BATCH {
                 break;
