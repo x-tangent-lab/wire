@@ -198,3 +198,52 @@ fn bridge_enforces_max_bytes_max_duration_and_single_close() {
     );
     drop((p1, q2));
 }
+
+/// `Bridge::close(id)` called immediately after `join()` is never lost even
+/// while the bridge loop is busy processing concurrent activity.
+#[test]
+fn close_immediately_after_join_is_never_lost() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let bridge = Bridge::new(Config::new().max_connections(64)).unwrap();
+
+    // Keep the bridge loop waking continuously on one active pair so `join` +
+    // `close` races with it without ever starving `max_connections`.
+    let (mut ping_a, bridge_a) = UnixStream::pair().unwrap();
+    let (bridge_b, mut ping_b) = UnixStream::pair().unwrap();
+    bridge.join(bridge_a, bridge_b).unwrap();
+    let stop_churn = Arc::new(AtomicBool::new(false));
+    let churn_flag = Arc::clone(&stop_churn);
+    let churn = thread::spawn(move || {
+        let mut buf = [0u8; 1];
+        while !churn_flag.load(Ordering::Relaxed) {
+            if ping_a.write_all(b"x").is_err() || ping_b.read_exact(&mut buf).is_err() {
+                break;
+            }
+        }
+    });
+
+    for round in 0..300usize {
+        let (a_peer, a) = UnixStream::pair().unwrap();
+        let (b, b_peer) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let id = bridge
+            .pair(a, b)
+            .on_end(move |ended| {
+                let _ = done_tx.send(ended.reason);
+            })
+            .join()
+            .unwrap();
+        bridge.close(id);
+        let reason = done_rx
+            .recv_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("bridge.close({id}) lost on round {round}"));
+        assert_eq!(reason, EndReason::Closed);
+        drop((a_peer, b_peer));
+    }
+
+    stop_churn.store(true, Ordering::Relaxed);
+    churn.join().unwrap();
+    assert_eq!(bridge.drain(Some(PATIENCE)).active, 0);
+}

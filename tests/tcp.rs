@@ -777,3 +777,45 @@ fn close_evicts_single_connection_and_on_event_reports_panics() {
 
     assert_eq!(serving.drain(Some(PATIENCE)).active, 0);
 }
+
+/// `Serving::close(id)` arriving right around `Connection::join` is never lost.
+#[test]
+fn close_during_join_handoff_is_never_lost() {
+    use std::os::unix::net::UnixStream;
+
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let (peer_tx, peer_rx) = mpsc::channel();
+    let (addr, serving) = serve(LOOPBACK, 64, move |connection| {
+        let id = connection.number();
+        let (dest, peer) = UnixStream::pair().unwrap();
+        let _ = peer_tx.send(peer);
+        let _ = seen_tx.send(id);
+        // Vary the tiny delay before `join` to hit both sides of the handoff.
+        for _ in 0..(id % 16) {
+            thread::yield_now();
+        }
+        let ended_tx = ended_tx.clone();
+        connection
+            .on_end(move |ended| {
+                let _ = ended_tx.send((id, ended.reason));
+            })
+            .join(dest);
+    });
+
+    for round in 1..=250u64 {
+        let client = connect(addr);
+        let id = seen_rx.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(id, round);
+        let _peer = peer_rx.recv_timeout(PATIENCE).unwrap();
+        serving.close(id);
+        let (closed_id, reason) = ended_rx
+            .recv_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("close({id}) lost on round {round}"));
+        assert_eq!(closed_id, id);
+        assert_eq!(reason, EndReason::Closed);
+        drop(client);
+    }
+
+    assert_eq!(serving.drain(Some(PATIENCE)).active, 0);
+}

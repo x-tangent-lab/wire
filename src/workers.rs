@@ -60,22 +60,22 @@ where
         }
     }
 
-    /// Submits `(id, item)` to run on a worker. Returns `false` if the pool is
-    /// closing or no thread could be started.
-    pub(crate) fn submit(&self, id: u64, item: T) -> bool {
+    /// Submits `(id, item)` to run on a worker. Returns `Err(item)` without
+    /// dropping it if the pool is closing or no thread could be started.
+    pub(crate) fn submit(&self, id: u64, item: T) -> Result<(), T> {
         let mut state = self.shared.lock();
         if state.closed {
-            return false;
+            return Err(item);
         }
         if state.queue.len() < state.idle {
             state.queue.push_back((id, item));
             self.shared.ready.notify_one();
-            return true;
+            return Ok(());
         }
         state.alive += 1;
         drop(state);
         let shared = Arc::clone(&self.shared);
-        let spawned = thread::Builder::new().spawn(move || worker_loop(shared, id, item));
+        let spawned = thread::Builder::new().spawn(move || worker_loop(shared));
         if let Err(err) = spawned {
             let mut state = self.shared.lock();
             state.alive -= 1;
@@ -84,9 +84,15 @@ where
             }
             drop(state);
             emit_event(self.shared.on_event.as_ref(), Event::WorkerSpawnFailed(err));
-            return false;
+            return Err(item);
         }
-        true
+        let mut state = self.shared.lock();
+        if state.closed {
+            return Err(item);
+        }
+        state.queue.push_back((id, item));
+        self.shared.ready.notify_one();
+        Ok(())
     }
 
     /// Stops accepting work and waits for every running worker to exit.
@@ -144,12 +150,11 @@ where
     }
 }
 
-fn worker_loop<T, F>(shared: Arc<Shared<T, F>>, first_id: u64, first: T)
+fn worker_loop<T, F>(shared: Arc<Shared<T, F>>)
 where
     F: Fn(T),
 {
     let _guard = Guard(Arc::clone(&shared));
-    run_one(&shared, first_id, first);
     loop {
         let next = {
             let mut state = shared.lock();
@@ -190,5 +195,62 @@ where
             return;
         };
         run_one(&shared, id, item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use super::*;
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn rejected_submit_returns_item_without_dropping_and_panics_recover() {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let hook: EventHook = Arc::new(move |ev| {
+            if let Event::DecisionPanicked { connection } = ev {
+                let _ = ev_tx.send(connection);
+            }
+        });
+        let workers = Workers::new(
+            move |(id, _flag): (u64, DropFlag)| {
+                if id == 1 {
+                    panic!("expected panic");
+                }
+                let _ = done_tx.send(id);
+            },
+            Some(hook),
+        );
+
+        let f1 = Arc::new(AtomicBool::new(false));
+        assert!(workers.submit(1, (1, DropFlag(Arc::clone(&f1)))).is_ok());
+        assert_eq!(ev_rx.recv().unwrap(), 1);
+        assert!(f1.load(Ordering::SeqCst));
+
+        let f2 = Arc::new(AtomicBool::new(false));
+        assert!(workers.submit(2, (2, DropFlag(Arc::clone(&f2)))).is_ok());
+        assert_eq!(done_rx.recv().unwrap(), 2);
+
+        workers.shutdown();
+
+        let f3 = Arc::new(AtomicBool::new(false));
+        let returned = workers.submit(3, (3, DropFlag(Arc::clone(&f3))));
+        assert!(returned.is_err());
+        assert!(
+            !f3.load(Ordering::SeqCst),
+            "rejected item must not be dropped inside submit"
+        );
+        drop(returned);
+        assert!(f3.load(Ordering::SeqCst));
     }
 }

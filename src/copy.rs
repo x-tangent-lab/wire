@@ -353,3 +353,104 @@ impl Half {
         self.offset = 0;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    fn nonblocking_pair() -> (UnixStream, UnixStream) {
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn enforces_exact_budget_across_prefix_and_transfer_for_both_paths() {
+        for no_splice in [false, true] {
+            let mut pump = Pump::new().unwrap();
+            let (mut src_peer, src) = nonblocking_pair();
+            let (dst, mut dst_peer) = nonblocking_pair();
+
+            let mut half = Half::with_prefix(b"HEAD".to_vec());
+            half.no_splice = no_splice;
+
+            // Total budget of 10 bytes: 4 from prefix + 6 from stream.
+            assert_eq!(
+                Pump::flush(&mut half, &dst, Some(10)),
+                Step::Open { written: 4 }
+            );
+            assert!(!half.has_pending());
+
+            src_peer.write_all(b"0123456789abcdef").unwrap();
+            assert_eq!(
+                pump.transfer(&mut half, &src, &dst, Some(6)),
+                Step::Limit { written: 6 }
+            );
+            assert_eq!(half.bytes, 10);
+
+            let mut got = [0u8; 32];
+            let n = dst_peer.read(&mut got).unwrap();
+            assert_eq!(&got[..n], b"HEAD012345");
+        }
+    }
+
+    #[test]
+    fn backpressure_spills_pending_and_eof_propagates_half_close() {
+        let mut pump = Pump::new().unwrap();
+        let (mut src_peer, src) = nonblocking_pair();
+        let (dst, mut dst_peer) = nonblocking_pair();
+
+        // Fill dst's socket buffer so transfer hits backpressure and spills.
+        let filler = vec![0x5Au8; 64 * 1024];
+        let mut filled = 0usize;
+        while let Ok(n) = (&dst).write(&filler) {
+            filled += n;
+        }
+
+        let payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+        src_peer.write_all(&payload).unwrap();
+        src_peer.shutdown(Shutdown::Write).unwrap();
+
+        let mut half = Half::default();
+        let step = pump.transfer(&mut half, &src, &dst, None);
+        assert!(matches!(step, Step::Open { .. }));
+        assert!(half.has_pending());
+
+        // Drain the filler and verify the spilled bytes flush intact, followed by EOF.
+        let mut sink = vec![0u8; 64 * 1024];
+        let mut drained = 0usize;
+        let mut received = Vec::new();
+        while !half.eof {
+            while let Ok(n) = dst_peer.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+                if drained < filled {
+                    let take_fill = (filled - drained).min(n);
+                    drained += take_fill;
+                    received.extend_from_slice(&sink[take_fill..n]);
+                } else {
+                    received.extend_from_slice(&sink[..n]);
+                }
+            }
+            if half.has_pending() {
+                assert!(matches!(
+                    Pump::flush(&mut half, &dst, None),
+                    Step::Open { .. }
+                ));
+            } else {
+                let s = pump.transfer(&mut half, &src, &dst, None);
+                assert!(matches!(s, Step::Open { .. } | Step::Eof { .. }));
+            }
+        }
+        // Drain any remaining bytes up to EOF.
+        dst_peer.set_nonblocking(false).unwrap();
+        dst_peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, payload);
+        assert_eq!(half.bytes, payload.len() as u64);
+    }
+}

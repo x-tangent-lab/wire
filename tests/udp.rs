@@ -647,3 +647,58 @@ fn udp_close_and_full_event_hook() {
     assert_eq!(id2, 2);
     assert_eq!(ended2.reason, EndReason::Stopped);
 }
+
+/// When a datagram exceeds `max_bytes`, the session ends immediately inside
+/// the `recvmmsg` batch so a smaller trailing datagram from the same sender
+/// cannot slip into the ended session.
+#[test]
+fn max_bytes_ends_session_immediately_mid_batch() {
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = backend.local_addr().unwrap();
+    backend.set_read_timeout(Some(PATIENCE)).unwrap();
+
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let served = socket.local_addr().unwrap();
+    let serving = udp::serve(
+        socket,
+        Config::new().max_connections(16).idle(NEVER_QUIET),
+        move |connection| {
+            let id = connection.number();
+            let ended_tx = ended_tx.clone();
+            connection
+                .max_bytes(5)
+                .on_end(move |ended| {
+                    let _ = ended_tx.send((id, ended));
+                })
+                .join(toward(to));
+        },
+    )
+    .unwrap();
+
+    let sender = toward(served);
+    // Establish session #1 with 2 bytes (3 bytes of budget remaining).
+    sender.send(b"aa").unwrap();
+    let mut buf = [0u8; 32];
+    let (n, first_src) = backend.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"aa");
+
+    // Send a 6-byte datagram (exceeds cap of 5) immediately followed by a
+    // 1-byte datagram that would still fit under 5 if session #1 stayed open.
+    sender.send(b"123456").unwrap();
+    sender.send(b"z").unwrap();
+
+    let (ended_id, ended) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(ended_id, 1);
+    assert_eq!(ended.reason, EndReason::MaxBytes);
+    assert_eq!((ended.sent, ended.received), (2, 0));
+
+    let (n, second_src) = backend.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"z");
+    assert_ne!(
+        second_src, first_src,
+        "trailing datagram must start a new session, not ride the capped one"
+    );
+
+    drop(serving);
+}
