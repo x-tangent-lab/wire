@@ -13,7 +13,7 @@ It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the
 - Override quiet time (`idle`), set a hard lifetime ceiling (`max_duration`), or cap total cumulative bytes (`max_bytes`) per connection.
 - Report a structured `Ended` summary (`sent`, `received`, `duration`, `reason: EndReason`) once a joined connection ends via `on_end`, query live atomic counters (`stats()`), observe non-fatal operational events via `Config::on_event`, and evict individual active connections with `close(number)`.
 - Serve no more connections at the same time than `Config::max_connections` allows, and scale across CPU cores via `SO_REUSEPORT` (`tcp::bind_reuseport`, `udp::bind_reuseport`).
-- Stop immediately on `Drop`, or gracefully drain with `drain(timeout)` (closing listeners / refusing new sessions while letting active connections finish up to `timeout`).
+- Stop immediately on `Drop`, or gracefully drain with `drain(timeout)` (closing listeners / refusing new sessions while letting active connections finish up to `timeout`), with a clonable `Handle` (`handle()`) to observe stats, close connections, or escalate an active drain to an immediate stop from another thread.
 
 **Streams** (`tcp`, `unix`, `vsock`, `Bridge`)
 
