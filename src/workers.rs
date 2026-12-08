@@ -197,3 +197,60 @@ where
         run_one(&shared, id, item);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use super::*;
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn rejected_submit_returns_item_without_dropping_and_panics_recover() {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let hook: EventHook = Arc::new(move |ev| {
+            if let Event::DecisionPanicked { connection } = ev {
+                let _ = ev_tx.send(connection);
+            }
+        });
+        let workers = Workers::new(
+            move |(id, _flag): (u64, DropFlag)| {
+                if id == 1 {
+                    panic!("expected panic");
+                }
+                let _ = done_tx.send(id);
+            },
+            Some(hook),
+        );
+
+        let f1 = Arc::new(AtomicBool::new(false));
+        assert!(workers.submit(1, (1, DropFlag(Arc::clone(&f1)))).is_ok());
+        assert_eq!(ev_rx.recv().unwrap(), 1);
+        assert!(f1.load(Ordering::SeqCst));
+
+        let f2 = Arc::new(AtomicBool::new(false));
+        assert!(workers.submit(2, (2, DropFlag(Arc::clone(&f2)))).is_ok());
+        assert_eq!(done_rx.recv().unwrap(), 2);
+
+        workers.shutdown();
+
+        let f3 = Arc::new(AtomicBool::new(false));
+        let returned = workers.submit(3, (3, DropFlag(Arc::clone(&f3))));
+        assert!(returned.is_err());
+        assert!(
+            !f3.load(Ordering::SeqCst),
+            "rejected item must not be dropped inside submit"
+        );
+        drop(returned);
+        assert!(f3.load(Ordering::SeqCst));
+    }
+}

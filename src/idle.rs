@@ -105,3 +105,97 @@ impl Deadlines {
             .map(|&Reverse((deadline, _))| deadline.saturating_duration_since(now))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn deadlines_reschedule_respect_hard_limit_and_compact() {
+        let t0 = Instant::now();
+        let mut heap = Deadlines::new();
+        let mut live: HashMap<u64, (Option<Duration>, Instant, Option<Instant>)> = HashMap::new();
+
+        // Connection 1: 100ms idle, 250ms hard ceiling.
+        live.insert(
+            1,
+            (
+                Some(Duration::from_millis(100)),
+                t0,
+                Some(t0 + Duration::from_millis(250)),
+            ),
+        );
+        heap.schedule(1, t0 + Duration::from_millis(100));
+
+        // Connection 2: 50ms idle, no hard ceiling.
+        live.insert(2, (Some(Duration::from_millis(50)), t0, None));
+        heap.schedule(2, t0 + Duration::from_millis(50));
+
+        assert_eq!(heap.next_timeout(t0), Some(Duration::from_millis(50)));
+
+        // Activity on #1 at t0 + 80ms pushes its idle deadline to t0 + 180ms.
+        live.get_mut(&1).unwrap().1 = t0 + Duration::from_millis(80);
+
+        // At t0 + 100ms, #2 expires and #1 is rescheduled to t0 + 180ms.
+        let mut expired = Vec::new();
+        heap.expire(
+            t0 + Duration::from_millis(100),
+            |id| live.get(&id).and_then(|&(i, l, h)| next_deadline(i, l, h)),
+            |id| expired.push(id),
+        );
+        assert_eq!(expired, vec![2]);
+        live.remove(&2);
+        assert_eq!(
+            heap.next_timeout(t0 + Duration::from_millis(100)),
+            Some(Duration::from_millis(80))
+        );
+
+        // Activity on #1 at t0 + 170ms would push idle to 270ms, but hard ceiling caps at 250ms.
+        live.get_mut(&1).unwrap().1 = t0 + Duration::from_millis(170);
+        expired.clear();
+        heap.expire(
+            t0 + Duration::from_millis(180),
+            |id| live.get(&id).and_then(|&(i, l, h)| next_deadline(i, l, h)),
+            |id| expired.push(id),
+        );
+        assert!(expired.is_empty());
+        assert_eq!(
+            heap.next_timeout(t0 + Duration::from_millis(180)),
+            Some(Duration::from_millis(70))
+        );
+
+        // At t0 + 250ms, #1 expires at its hard ceiling.
+        heap.expire(
+            t0 + Duration::from_millis(250),
+            |id| live.get(&id).and_then(|&(i, l, h)| next_deadline(i, l, h)),
+            |id| expired.push(id),
+        );
+        assert_eq!(expired, vec![1]);
+        live.remove(&1);
+
+        // Compaction removes stale entries once heap grows past max(live * 2, 256).
+        for id in 10..400u64 {
+            heap.schedule(id, t0 + Duration::from_secs(60));
+        }
+        live.insert(10, (Some(Duration::from_secs(60)), t0, None));
+        heap.compact(live.len(), |id| live.contains_key(&id));
+        assert_eq!(heap.heap.len(), 1);
+    }
+
+    #[test]
+    fn timespec_clamps_and_earlier_picks_minimum() {
+        assert!(timespec(None).is_none());
+        let huge = timespec(Some(Duration::MAX)).unwrap();
+        assert_eq!(huge.tv_sec, MAX_WAIT.as_secs() as i64);
+        assert_eq!(huge.tv_nsec, i64::from(MAX_WAIT.subsec_nanos()));
+
+        let short = Duration::from_millis(10);
+        let long = Duration::from_secs(1);
+        assert_eq!(earlier(Some(long), Some(short)), Some(short));
+        assert_eq!(earlier(Some(short), None), Some(short));
+        assert_eq!(earlier(None, Some(long)), Some(long));
+        assert_eq!(earlier(None, None), None);
+    }
+}
