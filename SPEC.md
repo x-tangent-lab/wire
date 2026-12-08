@@ -110,7 +110,7 @@ Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
 
 ## Files
 
-- `src/lib.rs`: crate root (`#![doc = include_str!("../README.md")]`), `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Counters`, `Wake`, `OnEnd`, public re-exports.
+- `src/lib.rs`: crate root (`#![doc = include_str!("../README.md")]`), `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Counters`, `Wake`, `Inbox`, `EVENT_BATCH`, `OnEnd`, public re-exports.
 - `src/idle.rs`: shared lazy-repush min-heap (`Deadlines`) tracking per-connection `(idle, max_duration)` expirations and `epoll` timeouts.
 - `src/workers.rs`: auto-scaling, idle-expiring cached thread pool for callers' synchronous decision functions with panic recovery and `Event` reporting.
 - `src/copy.rs`: shared-pipe `splice(2)` transfer engine with backpressure spill buffers, `read`/`write` fallback, and exact `max_bytes` capping.
@@ -129,7 +129,7 @@ Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
 
 ## Decisions
 
-- **Clonable `Handle` for drain escalation (`Serving::handle` / `Bridge::handle`).** On 7 December 2026 the owner approved adding a clonable, thread-safe `Handle` (`stats()`, `close(number)`, `stop()`) so callers — including the `wire` command during background drains and second-signal shutdown — can observe counters, close connections, or escalate an in-progress `drain` to an immediate stop without breaking `1.0` signatures.
+- **Hardening, `Handle`, non-blocking stdout/drains, and `v1.1.0`.** On 7 December 2026 the owner approved adding a clonable, thread-safe `Handle` (`stats()`, `close(number)`, `stop()`) on `Serving` and `Bridge`, decoupling command stdout onto a bounded writer thread that logs drop counts, carrying over listeners across same-address reload renames and binding non-conflicting moves upfront, running command drains off the main loop with second-signal escalation, requiring `vsock_loopback` under `CI`, clarifying the command-vs-library rule in `AGENTS.md`, and releasing `v1.1.0`.
 
 - **`1.0.0` SemVer API freeze, optional CLI feature, and `clic` 1.2 shortened flags.** On 7 December 2026 the owner approved freezing `wire` `1.0.0` with `Config` builders across all `serve`/`Bridge::new` entrypoints, `#[non_exhaustive]` on `Stats`/`Keepalive`/`Ended`/`EndReason`/`Event`/`JoinErrorKind`, `Ended` summaries in `on_end`, server-level `Config::on_event`, single-connection `Serving::close` / `Bridge::close`, symmetric `prepend_to_client` / `Pair::prepend_to_a`, typed `JoinError`, `OwnedFd`/`try_clone` on `vsock` types, making `command` opt-in (`default = []`) so library consumers pull only `libc` + `rustix`, and upgrading `clic` to `v1.2.0` with top-level `-l`/`-t`/`-p`/`-w`/`-d` and `f.*` CLI shortcuts.
 

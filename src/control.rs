@@ -10,19 +10,14 @@
 //! - `stats [name]` -> `ok <count>` followed by
 //!   `<name> active=<n> accepted=<n> joined=<n> sent=<n> received=<n>` lines
 
-use std::env;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::IpAddr;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
-use clic::Written;
+use clic::{Clic, Outcome, ParseOptions};
 use rustix::event::{PollFd, PollFlags};
 
-use crate::{
-    DropOutcome, FileMode, Forward, Manager, Protocol, SocketFile, Span, listen_at,
-    validate_forward,
-};
+use crate::{DropOutcome, Forward, Manager, Serve, SocketFile, listen_at, validate_forward};
 
 /// Maximum length of a single control command line.
 const MAX_LINE: usize = 8192;
@@ -420,131 +415,34 @@ fn handle_stats(args: &[String], manager: &Manager) -> String {
 }
 
 fn parse_forward(pairs: &[String]) -> Result<Forward, String> {
-    let cwd = env::current_dir().ok();
-    let mut listen: Option<Written> = None;
-    let mut to: Option<Written> = None;
-    let mut protocol = Protocol::Tcp;
-    let mut max_connections: usize = 1024;
-    let mut workers: usize = 1;
-    let mut connect_limit: Option<Span> = None;
-    let mut idle: Option<Span> = None;
-    let mut max_duration: Option<Span> = None;
-    let mut max_bytes: Option<u64> = None;
-    let mut keepalive: Option<Span> = None;
-    let mut source: Option<IpAddr> = None;
-    let mut mode: Option<FileMode> = None;
-
+    let mut args: Vec<String> = Vec::with_capacity(pairs.len());
     for token in pairs {
         let Some((key, value)) = token.split_once('=') else {
             return Err(format!("expected `key=value`, got `{token}`"));
         };
         let key = key.trim_start_matches("--");
-        match key {
-            "listen" => {
-                listen = Some(Written {
-                    text: value.to_owned(),
-                    folder: cwd.clone(),
-                });
-            }
-            "to" => {
-                to = Some(Written {
-                    text: value.to_owned(),
-                    folder: cwd.clone(),
-                });
-            }
-            "protocol" => {
-                protocol = match value {
-                    "tcp" => Protocol::Tcp,
-                    "udp" => Protocol::Udp,
-                    other => {
-                        return Err(format!(
-                            "unknown protocol `{other}` (expected `tcp` or `udp`)"
-                        ));
-                    }
-                };
-            }
-            "max_connections" => {
-                max_connections = value
-                    .parse()
-                    .map_err(|err| format!("invalid `max_connections` `{value}`: {err}"))?;
-            }
-            "workers" => {
-                workers = value
-                    .parse()
-                    .map_err(|err| format!("invalid `workers` `{value}`: {err}"))?;
-                if workers < 1 {
-                    return Err("`workers` must be at least 1".into());
-                }
-            }
-            "connect_limit" => {
-                connect_limit = Some(
-                    value
-                        .parse()
-                        .map_err(|err| format!("invalid `connect_limit` `{value}`: {err}"))?,
-                );
-            }
-            "idle" => {
-                idle = Some(
-                    value
-                        .parse()
-                        .map_err(|err| format!("invalid `idle` `{value}`: {err}"))?,
-                );
-            }
-            "max_duration" => {
-                max_duration = Some(
-                    value
-                        .parse()
-                        .map_err(|err| format!("invalid `max_duration` `{value}`: {err}"))?,
-                );
-            }
-            "max_bytes" => {
-                max_bytes = Some(
-                    value
-                        .parse()
-                        .map_err(|err| format!("invalid `max_bytes` `{value}`: {err}"))?,
-                );
-            }
-            "keepalive" => {
-                keepalive = Some(
-                    value
-                        .parse()
-                        .map_err(|err| format!("invalid `keepalive` `{value}`: {err}"))?,
-                );
-            }
-            "source" => {
-                source = Some(
-                    value
-                        .parse()
-                        .map_err(|err| format!("invalid `source` `{value}`: {err}"))?,
-                );
-            }
-            "mode" => {
-                mode = Some(
-                    value
-                        .parse()
-                        .map_err(|err| format!("invalid `mode` `{value}`: {err}"))?,
-                );
-            }
-            other => return Err(format!("unknown key `{other}`")),
+        if key.is_empty() || key.contains(['.', ' ', '\t']) {
+            return Err(format!("invalid key `{key}`"));
         }
+        args.push(format!("forwards.x.{key}={value}"));
     }
-
-    let listen = listen.ok_or_else(|| "missing required key `listen`".to_owned())?;
-    let to = to.ok_or_else(|| "missing required key `to`".to_owned())?;
-    Ok(Forward {
-        listen,
-        to,
-        protocol,
-        max_connections,
-        workers,
-        connect_limit,
-        idle,
-        max_duration,
-        max_bytes,
-        keepalive,
-        source,
-        mode,
-    })
+    if args.is_empty() {
+        return Err("missing required keys `listen` and `to`".into());
+    }
+    let parsed = Serve::parse_with(
+        &args,
+        std::iter::empty::<(&str, &str)>(),
+        ParseOptions::default(),
+    )
+    .map_err(|err| err.to_string().replace('\n', "; "))?;
+    match parsed {
+        Outcome::Run(mut parsed) => parsed
+            .value
+            .forwards
+            .remove("x")
+            .ok_or_else(|| "missing required keys `listen` and `to`".into()),
+        Outcome::Exit { .. } => Err("unexpected control arguments".into()),
+    }
 }
 
 /// Splits a whitespace-delimited command line, honoring single and double quotes.
@@ -588,4 +486,26 @@ fn split_tokens(line: &str) -> Result<Vec<String>, String> {
         out.push(current);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_tokens_handles_quotes_escapes_and_errors() {
+        assert_eq!(split_tokens("").unwrap(), Vec::<String>::new());
+        assert_eq!(split_tokens("   \t  ").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            split_tokens(r#"add web listen="/tmp/my sock" to='127.0.0.1:80'"#).unwrap(),
+            vec!["add", "web", "listen=/tmp/my sock", "to=127.0.0.1:80"]
+        );
+        assert_eq!(
+            split_tokens(r#"say "a\"b\\c" 'a\b' "" ''"#).unwrap(),
+            vec!["say", r#"a"b\c"#, r"a\b", "", ""]
+        );
+        assert!(split_tokens(r#"add "unclosed"#).is_err());
+        assert!(split_tokens("add 'unclosed").is_err());
+        assert!(split_tokens(r#"add "dangling\"#).is_err());
+    }
 }

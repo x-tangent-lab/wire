@@ -3,7 +3,7 @@
 //! synchronous decision functions on cached workers, and delegates joined
 //! pairs to [`crate::bridge::PairPool`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -22,8 +22,8 @@ use crate::idle;
 use crate::socket::{self, Keepalive};
 use crate::workers::Workers;
 use crate::{
-    Config, Counters, EndReason, Ended, Event as WireEvent, EventHook, Serving, Wake, emit_event,
-    invoke_on_end,
+    Config, Counters, EVENT_BATCH, EndReason, Ended, Event as WireEvent, EventHook, Inbox, Serving,
+    Wake, emit_event, invoke_on_end,
 };
 
 /// Token for the listening socket.
@@ -31,9 +31,6 @@ const LISTENER: u64 = 1;
 
 /// Pause after a transient accept error (such as running out of descriptors).
 const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
-
-/// Maximum `epoll` events pulled per wait call.
-const EVENT_BATCH: usize = 64;
 
 /// A connection that carries a stream of bytes: TCP, Unix domain socket, or
 /// Linux `AF_VSOCK`. Any kind can be joined to any other.
@@ -178,7 +175,7 @@ pub struct Connection<C: Stream> {
     number: u64,
     client: Option<Arc<C>>,
     opts: JoinOptions,
-    inbox: Arc<Inbox<C>>,
+    inbox: Arc<Inbox<Command<C>>>,
     pre_join: Arc<PreJoin>,
     handed_off: bool,
 }
@@ -212,12 +209,7 @@ impl<C: Stream> Connection<C> {
     /// Attaches leading bytes already read from [`client`](Self::client) so
     /// that they are sent to the destination first once joined.
     pub fn prepend(mut self, bytes: impl Into<Vec<u8>>) -> Self {
-        let bytes = bytes.into();
-        if self.opts.prefix_to_dest.is_empty() {
-            self.opts.prefix_to_dest = bytes;
-        } else {
-            self.opts.prefix_to_dest.extend_from_slice(&bytes);
-        }
+        self.opts.push_prefix_to_dest(bytes.into());
         self
     }
 
@@ -225,12 +217,7 @@ impl<C: Stream> Connection<C> {
     /// [`client`](Self::client) first once joined, before copying bytes from
     /// the destination.
     pub fn prepend_to_client(mut self, bytes: impl Into<Vec<u8>>) -> Self {
-        let bytes = bytes.into();
-        if self.opts.prefix_to_client.is_empty() {
-            self.opts.prefix_to_client = bytes;
-        } else {
-            self.opts.prefix_to_client.extend_from_slice(&bytes);
-        }
+        self.opts.push_prefix_to_client(bytes.into());
         self
     }
 
@@ -366,33 +353,6 @@ enum Command<C: Stream> {
     Closed,
 }
 
-struct Inbox<C: Stream> {
-    wake: Arc<Wake>,
-    queue: Mutex<VecDeque<Command<C>>>,
-}
-
-impl<C: Stream> Inbox<C> {
-    fn new(wake: Arc<Wake>) -> Inbox<C> {
-        Inbox {
-            wake,
-            queue: Mutex::new(VecDeque::new()),
-        }
-    }
-
-    fn push(&self, command: Command<C>) {
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(command);
-        self.wake.notify();
-    }
-
-    fn drain(&self, out: &mut Vec<Command<C>>) {
-        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        out.extend(queue.drain(..));
-    }
-}
-
 /// Sockets currently inside callers' decision functions, so stopping the
 /// serving unblocks reads on them immediately.
 #[derive(Default)]
@@ -476,7 +436,7 @@ struct Engine<L: Listening, F> {
     next_id: u64,
     pool: PairPool,
     pre_join: Arc<PreJoin>,
-    inbox: Arc<Inbox<L::Client>>,
+    inbox: Arc<Inbox<Command<L::Client>>>,
     workers: Workers<Connection<L::Client>, F>,
     on_event: Option<EventHook>,
 }

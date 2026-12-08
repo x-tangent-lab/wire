@@ -45,7 +45,7 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and an optional command (`--features command`) that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI arguments, powered by `clic` 1.2. It listens at each address that the configuration names, and carries each connection to the address named for it, until interrupted (`SIGINT`) or terminated (`SIGTERM`).
+The crate is a library, and an optional command (`--features command`) that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI arguments, powered by `clic` 1.2. It listens at each address that the configuration names, carries each connection to the address named for it, supports `SIGHUP` config-file reload and an optional `--control` Unix socket, and shuts down cleanly on `SIGINT`/`SIGTERM`.
 
 ```text
 wire -l 127.0.0.1:8080 -t 127.0.0.1:9000
@@ -56,41 +56,7 @@ wire -c forward.toml --format json -d 5s
 wire -c forward.toml --unset forwards.web --print-config
 ```
 
-**Global options & CLI shortcuts**
-
-- `-q`, `--quiet`: suppress normal stdout event lines.
-- `--format text|json`: print human-readable lines (`text`, default) or NDJSON event objects (`json`).
-- `-d`, `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and let active connections finish for up to `<duration>` before force-closing them.
-- `--control <path>`: bind an owner-only (`0o600`) non-blocking Unix control socket for live `add`, `drop`, `list`, and `stats` commands (allows starting with zero initial forwards).
-- Single-forward shortcuts (`forwards.default.*`): `-l`/`--listen`, `-t`/`--to`, `-p`/`--protocol`, `-w`/`--workers`, `--max-connections`, `--connect-limit`, `--idle`, `--max-duration`, `--max-bytes`, `--keepalive`, `--source`, `--mode`.
-- Named-forward shorthand: `--f.<name>.<key>=<val>` or `f.<name>.<key>=<val>` (alias for `forwards.<name>.<key>`).
-- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
-
-**Live reload (`SIGHUP`) & control socket (`--control`)**
-
-- **`SIGHUP` reloads `-c`/`--config` files only:** when started with one or more config files, `SIGHUP` re-parses them (with the original startup environment and CLI overrides), hot-swaps target/limit changes, Unix socket `mode` permissions, and same-address renames in place with zero listener downtime, binds new and moved listeners upfront before stopping old ones, drops removed config forwards, and leaves control-added forwards untouched. Invalid configs or upfront bind errors are logged to `stderr` while keeping all running forwards untouched (same-address rebinds stop the old listener before rebinding). If no config file was given at startup, `SIGHUP` prints `SIGHUP ignored: no config file was given` and changes nothing.
-- **`--control <path>` line protocol** (usable with `nc -U`, `socat`, or any Unix socket client):
-  - `add <name> listen=<place> to=<target> [<key>=<value>...]` → `ok <name> <place>` or `err <reason>`
-  - `drop <name> [drain=<duration>]` → `ok <name>` or `err <reason>`
-  - `list` → `ok <count>` followed by `<name> <place> -> <to>` lines
-  - `stats [name]` → `ok <count>` followed by `<name> active=<n> accepted=<n> joined=<n> sent=<n> received=<n>` lines
-
-**The description** holds a table `[forwards.<name>]` for each address to listen on:
-
-- `listen`: IP:port (port `0` chooses a free port), Unix socket path starting with `/` or `.` (relative to the config file or working directory), or `vsock://<cid>:<port>` (`any`, `local`, `host`, `hypervisor`, or numeric CID; port `0`/`any` chooses a free port). Stale Unix sockets from a `SIGKILL`ed run are replaced; on clean `SIGINT`/`SIGTERM`, Unix sockets created by the command are removed.
-- `to`: IPv4, bracketed IPv6 (`[::1]:5432`), or hostname with port (looked up per connection), Unix socket path, or `vsock://<cid>:<port>`.
-- `protocol`: `"tcp"` (default) or `"udp"`, for IP listeners.
-- `max_connections`: concurrent connection limit (default `1024`).
-- `workers`: independent `SO_REUSEPORT` `epoll` loops for a TCP or UDP listener (default `1`).
-- `connect_limit`: TCP/vsock connect timeout (default `"10s"`).
-- `idle`: quiet timeout (default `"2m"` for UDP per RFC 4787; none for streams).
-- `max_duration`: optional hard lifetime ceiling per connection.
-- `max_bytes`: optional cumulative byte cap across both directions per connection.
-- `keepalive`: optional TCP keepalive idle duration (enables `SO_KEEPALIVE` with 3 probes spaced at `keepalive / 3`, min 1s; TCP only).
-- `source`: optional local IP address to bind outbound TCP or UDP connections to.
-- `mode`: optional octal permission bits (`0000`–`0777`, e.g. `"0660"`) for a listening Unix socket.
-
-Everything is validated upfront before binding any socket; invalid configurations exit `1` (CLI usage errors exit `2`) without serving or leaving socket files on disk.
+See `SPEC.md` or `wire --help` for the complete list of global options, `[forwards.<name>]` keys, `SIGHUP` reload rules, and `--control` protocol commands.
 
 **What it prints (`--format text`)**
 

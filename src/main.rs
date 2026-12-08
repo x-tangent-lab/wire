@@ -59,7 +59,7 @@ use crate::output::Output;
     remap("forwards.default.mode" => "mode"),
     remap("forwards.*" => "f.*"),
 )]
-struct Serve {
+pub(crate) struct Serve {
     #[clic(flatten)]
     verbosity: Verbosity,
     /// Output format for lifecycle events (`text` or `json`).
@@ -72,7 +72,7 @@ struct Serve {
     control: Option<clic::Path>,
     /// Named forwards, each mapping a listening place to a destination.
     #[clic(default)]
-    forwards: BTreeMap<String, Forward>,
+    pub(crate) forwards: BTreeMap<String, Forward>,
 }
 
 /// One address to listen on, and where its connections are carried to.

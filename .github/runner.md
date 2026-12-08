@@ -6,7 +6,7 @@ Each job runs as the user who set the runner up, with everything that user can r
 
 ## What this repository needs of it
 
-- Linux, with `git` and `rustup`.
+- Linux, with `git`, `rustup`, and the `vsock_loopback` kernel module loaded (required by `tests/vsock.rs` when `CI` is set).
 - A key of that user that reads, over SSH, the private repositories that crates are fetched from. Cargo fetches them with the `git` of the machine, as `.cargo/config.toml` says.
 
 ## What it keeps
