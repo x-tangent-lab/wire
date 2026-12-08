@@ -2,14 +2,14 @@
 
 Serve a socket, and join each connection that comes to it to another one, for TCP, Unix sockets, Linux `AF_VSOCK`, and UDP — or bridge any two already-open streams directly.
 
-This describes the crate on 7 December 2026.
+This describes the crate on 8 December 2026.
 
 ## Scope
 
 - It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the datagrams of UDP, plus standalone bridging of already-open stream pairs via `Bridge`.
 - It has the same notions for all of them: a connection, a synchronous decision function of the caller, a concurrency limit, per-connection transport controls (`idle`, `max_duration`, `max_bytes`, `keepalive`), live atomic counters (`Stats`), graceful draining (`drain`), and immediate stop on `Drop`.
 - It serves a socket that it is given, in whatever network that socket lives, on an `epoll` loop of its own.
-- It is a library, and an optional command (`--features command`) that does the plain case from configuration files, environment variables, and CLI arguments via `clic` 1.2.
+- It is a library, and an optional command (`--features command`) that does the plain case from configuration files, environment variables, and CLI arguments via `clic` 2.0.
 - It does not open the other connection or decide where it leads in the library. The caller's function does.
 - It does not parse protocols, terminate TLS, or rewrite what a connection carries.
 - It does not carry what is none of these, such as Unix datagram sockets.
@@ -63,11 +63,11 @@ This describes the crate on 7 December 2026.
 - `vsock::{serve, Addr, ParseAddrError, VsockListener, VsockStream, Connection, CID_ANY, CID_HYPERVISOR, CID_LOCAL, CID_HOST, PORT_ANY}`
 - `udp::{serve, bind_reuseport, connect_from, Connection}`
 - Root exports: `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Keepalive`, `Bridge`, `Pair`, `JoinError`, `JoinErrorKind`, `Connection`, `Stream`.
-- Default build (`default = []`) is library-only, depending on `libc` and `rustix` alone. Optional feature `command` builds the `wire` binary using `clic` 1.2 (zero-`serde`) and `humantime`.
+- Default build (`default = []`) is library-only, depending on `libc` and `rustix` alone. Optional feature `command` builds the `wire` binary using `clic` 2.0 (zero-`serde`) and `humantime`.
 
 ## The command
 
-Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
+Root command driven by `clic` 2.0 (`#[derive(Clic)]`, `overrides = "both"`).
 
 **Global options & CLI shortcuts**
 
@@ -122,12 +122,14 @@ Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
 - `src/vsock.rs`: pure-`libc` Linux `AF_VSOCK` `Addr`, `VsockListener`, `VsockStream` (`OwnedFd` interop, `try_clone`), `Connection`, and `serve`.
 - `src/datagram.rs`: pre-allocated `recvmmsg(2)` ingress batch receiver and zero-copy `recvmmsg(2)`/`sendmmsg(2)` reply slab with `IP_PKTINFO`/`IPV6_RECVPKTINFO`.
 - `src/udp.rs`: single-`epoll` UDP server with `recvmmsg`/`sendmmsg` batching, per-connection limits, `stats`, `close`, `drain`, `bind_reuseport`, and `connect_from`.
-- `src/main.rs`: `wire` CLI via `clic` 1.2 (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
+- `src/main.rs`: `wire` CLI via `clic` 2.0 (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
 - `src/output.rs`: CLI-only bounded non-blocking stdout event writer thread with drop counting and bounded shutdown flush.
 - `src/control.rs`: CLI-only non-blocking multiplexed owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
 - `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `trial/mod.rs`.
 
 ## Decisions
+
+- **Upgraded `clic` to `v2.0.0`.** On 8 December 2026 the owner requested upgrading the optional `command` dependency from `clic` `v1.2.0` to `v2.0.0`.
 
 - **Hardening, `Handle`, non-blocking stdout/drains, and `v1.1.0`.** On 7 December 2026 the owner approved adding a clonable, thread-safe `Handle` (`stats()`, `close(number)`, `stop()`) on `Serving` and `Bridge`, decoupling command stdout onto a bounded writer thread that logs drop counts, carrying over listeners across same-address reload renames and binding non-conflicting moves upfront, running command drains off the main loop with second-signal escalation, requiring `vsock_loopback` under `CI`, clarifying the command-vs-library rule in `AGENTS.md`, and releasing `v1.1.0`.
 

@@ -10,8 +10,8 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "clic"
-version = "1.2.0"
-source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v1.2.0#74c6043cb0e6e3401c333406e6395030942de398"
+version = "2.0.0"
+source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v2.0.0#2e0b839d38283c3588ec701ec6279f6776eb9c56"
 dependencies = [
  "clic-derive",
  "toml",
@@ -19,8 +19,8 @@ dependencies = [
 
 [[package]]
 name = "clic-derive"
-version = "1.2.0"
-source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v1.2.0#74c6043cb0e6e3401c333406e6395030942de398"
+version = "2.0.0"
+source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v2.0.0#2e0b839d38283c3588ec701ec6279f6776eb9c56"
 
 [[package]]
 name = "equivalent"
