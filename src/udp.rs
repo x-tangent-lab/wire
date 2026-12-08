@@ -7,12 +7,12 @@
 //! them, and ends when neither side has sent anything for a while, or when
 //! a per-connection lifetime or byte limit is reached.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustix::buffer::spare_capacity;
@@ -25,8 +25,8 @@ use crate::idle::{self, Deadlines};
 use crate::socket;
 use crate::workers::Workers;
 use crate::{
-    Config, Counters, EndReason, Ended, Event as WireEvent, EventHook, OnEnd, Serving, Wake,
-    emit_event, invoke_on_end,
+    Config, Counters, EVENT_BATCH, EndReason, Ended, Event as WireEvent, EventHook, Inbox, OnEnd,
+    Serving, Wake, emit_event, invoke_on_end,
 };
 
 /// Default quiet timeout for UDP sessions when [`Config::idle`] is omitted
@@ -47,9 +47,6 @@ const INCOMING_ROUNDS: usize = 4;
 /// Maximum `recvmmsg` reply rounds read from one destination socket per
 /// `epoll` event before yielding to other sessions.
 const REPLY_ROUNDS: usize = 4;
-
-/// Maximum `epoll` events pulled per wait call.
-const EVENT_BATCH: usize = 64;
 
 /// Pause after a transient receive error on the served socket.
 const SOCKET_PAUSE: Duration = Duration::from_millis(50);
@@ -86,7 +83,7 @@ pub struct Connection {
     max_duration: Option<Duration>,
     max_bytes: Option<u64>,
     on_end: Option<OnEnd>,
-    inbox: Arc<Inbox>,
+    inbox: Arc<Inbox<Command>>,
     handed_off: bool,
 }
 
@@ -249,33 +246,6 @@ enum Command {
     Closed(u64),
 }
 
-struct Inbox {
-    wake: Arc<Wake>,
-    queue: Mutex<VecDeque<Command>>,
-}
-
-impl Inbox {
-    fn new(wake: Arc<Wake>) -> Inbox {
-        Inbox {
-            wake,
-            queue: Mutex::new(VecDeque::new()),
-        }
-    }
-
-    fn push(&self, command: Command) {
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(command);
-        self.wake.notify();
-    }
-
-    fn drain(&self, out: &mut Vec<Command>) {
-        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        out.extend(queue.drain(..));
-    }
-}
-
 enum ReplyStep {
     Done,
     Retry,
@@ -321,7 +291,7 @@ struct Engine<F> {
     closed_pending: HashSet<u64>,
     incoming: RecvBatch,
     replies: ReplyBatch,
-    inbox: Arc<Inbox>,
+    inbox: Arc<Inbox<Command>>,
     workers: Workers<Connection, F>,
     on_event: Option<EventHook>,
 }

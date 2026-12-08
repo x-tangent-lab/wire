@@ -19,13 +19,12 @@ use crate::idle::{self, Deadlines};
 use crate::socket::Keepalive;
 use crate::stream::Stream;
 use crate::stream::carried::Carried;
-use crate::{Config, Counters, EndReason, Ended, Handle, OnEnd, Stats, Wake, invoke_on_end};
+use crate::{
+    Config, Counters, EVENT_BATCH, EndReason, Ended, Handle, OnEnd, Stats, Wake, invoke_on_end,
+};
 
 /// Token for the `eventfd` that wakes the `epoll` loop.
 pub(crate) const WAKE: u64 = 0;
-
-/// Maximum `epoll` events pulled per wait call.
-const EVENT_BATCH: usize = 64;
 
 /// Why [`Bridge::join`] or [`Pair::join`] refused a stream pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +89,24 @@ pub(crate) struct JoinOptions {
     pub(crate) max_bytes: Option<u64>,
     pub(crate) keepalive: Option<Keepalive>,
     pub(crate) on_end: Option<OnEnd>,
+}
+
+impl JoinOptions {
+    pub(crate) fn push_prefix_to_dest(&mut self, bytes: Vec<u8>) {
+        append_prefix(&mut self.prefix_to_dest, bytes);
+    }
+
+    pub(crate) fn push_prefix_to_client(&mut self, bytes: Vec<u8>) {
+        append_prefix(&mut self.prefix_to_client, bytes);
+    }
+}
+
+fn append_prefix(slot: &mut Vec<u8>, bytes: Vec<u8>) {
+    if slot.is_empty() {
+        *slot = bytes;
+    } else {
+        slot.extend_from_slice(&bytes);
+    }
 }
 
 /// One joined stream pair carried by an `epoll` loop.
@@ -660,23 +677,13 @@ impl<A: Stream, B: Stream> fmt::Debug for Pair<'_, A, B> {
 impl<A: Stream, B: Stream> Pair<'_, A, B> {
     /// Sends `bytes` to `b` before copying unread bytes from `a`.
     pub fn prepend(mut self, bytes: impl Into<Vec<u8>>) -> Self {
-        let bytes = bytes.into();
-        if self.opts.prefix_to_dest.is_empty() {
-            self.opts.prefix_to_dest = bytes;
-        } else {
-            self.opts.prefix_to_dest.extend_from_slice(&bytes);
-        }
+        self.opts.push_prefix_to_dest(bytes.into());
         self
     }
 
     /// Sends `bytes` to `a` before copying unread bytes from `b`.
     pub fn prepend_to_a(mut self, bytes: impl Into<Vec<u8>>) -> Self {
-        let bytes = bytes.into();
-        if self.opts.prefix_to_client.is_empty() {
-            self.opts.prefix_to_client = bytes;
-        } else {
-            self.opts.prefix_to_client.extend_from_slice(&bytes);
-        }
+        self.opts.push_prefix_to_client(bytes.into());
         self
     }
 

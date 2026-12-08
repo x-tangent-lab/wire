@@ -75,6 +75,11 @@ struct Serve {
     forwards: BTreeMap<String, Forward>,
 }
 
+/// Defaults shared between `clic` configuration and `--control` `add`.
+pub(crate) const DEFAULT_PROTOCOL: Protocol = Protocol::Tcp;
+pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+pub(crate) const DEFAULT_WORKERS: usize = 1;
+
 /// One address to listen on, and where its connections are carried to.
 #[derive(Clic)]
 pub(crate) struct Forward {
@@ -83,13 +88,13 @@ pub(crate) struct Forward {
     /// Destination host:port, Unix socket path (`/` or `.`), or `vsock://<cid>:<port>`.
     pub(crate) to: Written,
     /// Protocol for an IP listening address (`tcp` or `udp`).
-    #[clic(default = Protocol::Tcp)]
+    #[clic(default = DEFAULT_PROTOCOL)]
     pub(crate) protocol: Protocol,
     /// Maximum number of connections carried at the same time.
-    #[clic(default = 1024)]
+    #[clic(default = DEFAULT_MAX_CONNECTIONS)]
     pub(crate) max_connections: usize,
     /// Independent `SO_REUSEPORT` serving loops for a TCP or UDP listener.
-    #[clic(default = 1, min = 1)]
+    #[clic(default = DEFAULT_WORKERS, min = 1)]
     pub(crate) workers: usize,
     /// For TCP/vsock, how long the destination may take to accept (default `10s`).
     pub(crate) connect_limit: Option<Span>,

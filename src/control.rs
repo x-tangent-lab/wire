@@ -20,8 +20,8 @@ use clic::Written;
 use rustix::event::{PollFd, PollFlags};
 
 use crate::{
-    DropOutcome, FileMode, Forward, Manager, Protocol, SocketFile, Span, listen_at,
-    validate_forward,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_PROTOCOL, DEFAULT_WORKERS, DropOutcome, FileMode, Forward,
+    Manager, Protocol, SocketFile, Span, listen_at, validate_forward,
 };
 
 /// Maximum length of a single control command line.
@@ -423,9 +423,9 @@ fn parse_forward(pairs: &[String]) -> Result<Forward, String> {
     let cwd = env::current_dir().ok();
     let mut listen: Option<Written> = None;
     let mut to: Option<Written> = None;
-    let mut protocol = Protocol::Tcp;
-    let mut max_connections: usize = 1024;
-    let mut workers: usize = 1;
+    let mut protocol = DEFAULT_PROTOCOL;
+    let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
+    let mut workers: usize = DEFAULT_WORKERS;
     let mut connect_limit: Option<Span> = None;
     let mut idle: Option<Span> = None;
     let mut max_duration: Option<Span> = None;

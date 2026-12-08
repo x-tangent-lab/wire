@@ -16,6 +16,7 @@ pub use crate::bridge::{Bridge, JoinError, JoinErrorKind, Pair};
 pub use crate::socket::Keepalive;
 pub use crate::stream::{Connection, Stream};
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -27,6 +28,9 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::Errno;
+
+/// Maximum `epoll` events pulled per wait call across all loops.
+pub(crate) const EVENT_BATCH: usize = 64;
 
 /// Callback invoked once a joined connection has ended.
 pub(crate) type OnEnd = Box<dyn FnOnce(Ended) + Send + 'static>;
@@ -457,5 +461,34 @@ impl Wake {
 impl AsFd for Wake {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+}
+
+/// Thread-safe command queue paired with a [`Wake`] `eventfd` for handing
+/// worker decisions back to an `epoll` loop.
+pub(crate) struct Inbox<T> {
+    wake: Arc<Wake>,
+    queue: Mutex<VecDeque<T>>,
+}
+
+impl<T> Inbox<T> {
+    pub(crate) fn new(wake: Arc<Wake>) -> Inbox<T> {
+        Inbox {
+            wake,
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub(crate) fn push(&self, command: T) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(command);
+        self.wake.notify();
+    }
+
+    pub(crate) fn drain(&self, out: &mut Vec<T>) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        out.extend(queue.drain(..));
     }
 }
