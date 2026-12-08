@@ -1302,3 +1302,183 @@ fn shortened_cli_flags_and_f_prefix_work_end_to_end() {
     assert_eq!(forward.ended().unwrap().0, Some(0));
     assert!(!sock_path.exists());
 }
+
+/// An unread or stalled stdout pipe never freezes forwarding or `SIGTERM`
+/// shutdown, and dropped lines are reported once stdout resumes draining.
+#[test]
+fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
+    use std::io::ErrorKind;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    // Single-threaded non-blocking echo server so 3,000+ short connections do
+    // not spawn thousands of backend threads.
+    let stop_backend = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_backend);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let backend_thread = thread::spawn(move || {
+        let mut conns: Vec<(TcpStream, Vec<u8>)> = Vec::new();
+        let mut buf = [0u8; 256];
+        while !stop_flag.load(Ordering::Relaxed) {
+            while let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_nonblocking(true);
+                conns.push((stream, Vec::new()));
+            }
+            let mut progressed = false;
+            conns.retain_mut(|(stream, out)| {
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => return false,
+                        Ok(n) => {
+                            out.extend_from_slice(&buf[..n]);
+                            progressed = true;
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => return false,
+                    }
+                }
+                while !out.is_empty() {
+                    match stream.write(out) {
+                        Ok(0) => return false,
+                        Ok(n) => {
+                            out.drain(..n);
+                            progressed = true;
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => return false,
+                    }
+                }
+                true
+            });
+            if !progressed {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+
+    // 1. Overflow both the kernel pipe (~64 KiB) and the 4096-line queue while
+    //    stdout is unread; established and new connections keep flowing, and
+    //    draining stdout reveals a `dropped N lines` notice.
+    let listen_addr = free_addr();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wire"))
+        .args(["-l", &listen_addr.to_string(), "-t", &backend.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    let mut steady = loop {
+        match TcpStream::connect(listen_addr) {
+            Ok(s) => break s,
+            Err(_) => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    steady
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    steady.write_all(b"hi").unwrap();
+    let mut echo = [0u8; 2];
+    steady.read_exact(&mut echo).unwrap();
+    assert_eq!(&echo, b"hi");
+
+    // 3,000 short connections produce ~6,000 event lines (well past the pipe + 4096 queue).
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..750 {
+                    let mut c = TcpStream::connect(listen_addr).unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    c.write_all(b"p").unwrap();
+                    let mut b = [0u8; 1];
+                    c.read_exact(&mut b).unwrap();
+                    assert_eq!(&b, b"p");
+                }
+            });
+        }
+    });
+
+    // Established connection still echoes promptly while stdout is still stalled.
+    steady.write_all(b"ok").unwrap();
+    steady.read_exact(&mut echo).unwrap();
+    assert_eq!(&echo, b"ok");
+    drop(steady);
+
+    // Now drain stdout on a thread, terminate wire, and verify the drop notice appeared.
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    // Allow the writer thread to unblock and flush the dropped summary before SIGTERM.
+    thread::sleep(Duration::from_millis(100));
+    // SAFETY: `child.id()` is the live child process owned by this test.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let logged = reader.join().unwrap();
+    assert!(
+        logged.lines().any(|l| l.starts_with("dropped ")),
+        "expected dropped-lines notice once stdout resumed"
+    );
+
+    // 2. SIGTERM also exits promptly when stdout stays unread until process exit.
+    let listen_addr2 = free_addr();
+    let mut child2 = Command::new(env!("CARGO_BIN_EXE_wire"))
+        .args(["-l", &listen_addr2.to_string(), "-t", &backend.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _unread_stdout = child2.stdout.take().unwrap();
+    let mut first = loop {
+        match TcpStream::connect(listen_addr2) {
+            Ok(s) => break s,
+            Err(_) => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    first
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    first.write_all(b"a").unwrap();
+    let mut b = [0u8; 1];
+    first.read_exact(&mut b).unwrap();
+    drop(first);
+
+    // Fill the kernel pipe (~64 KiB) so the writer thread is blocked in `write`.
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut b = [0u8; 1];
+                for _ in 0..300 {
+                    let mut c = TcpStream::connect(listen_addr2).unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    c.write_all(b"x").unwrap();
+                    c.read_exact(&mut b).unwrap();
+                }
+            });
+        }
+    });
+
+    let term_started = Instant::now();
+    // SAFETY: `child2.id()` is the live child process owned by this test.
+    unsafe {
+        libc::kill(child2.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status2 = child2.wait().unwrap();
+    assert_eq!(status2.code(), Some(0));
+    assert!(
+        term_started.elapsed() < Duration::from_secs(2),
+        "SIGTERM hung on stalled stdout: {:?}",
+        term_started.elapsed()
+    );
+
+    stop_backend.store(true, Ordering::Relaxed);
+    backend_thread.join().unwrap();
+}
