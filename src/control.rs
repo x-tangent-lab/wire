@@ -589,3 +589,25 @@ fn split_tokens(line: &str) -> Result<Vec<String>, String> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_tokens_handles_quotes_escapes_and_errors() {
+        assert_eq!(split_tokens("").unwrap(), Vec::<String>::new());
+        assert_eq!(split_tokens("   \t  ").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            split_tokens(r#"add web listen="/tmp/my sock" to='127.0.0.1:80'"#).unwrap(),
+            vec!["add", "web", "listen=/tmp/my sock", "to=127.0.0.1:80"]
+        );
+        assert_eq!(
+            split_tokens(r#"say "a\"b\\c" 'a\b' "" ''"#).unwrap(),
+            vec!["say", r#"a"b\c"#, r"a\b", "", ""]
+        );
+        assert!(split_tokens(r#"add "unclosed"#).is_err());
+        assert!(split_tokens("add 'unclosed").is_err());
+        assert!(split_tokens(r#"add "dangling\"#).is_err());
+    }
+}
