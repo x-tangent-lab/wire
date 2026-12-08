@@ -866,19 +866,19 @@ fn run_bridge(
         let now = Instant::now();
         let expired = pool.expire(&epoll, now);
         release(expired);
-        // Drain queued joins first so an immediately following `close(id)`
-        // always finds the pair in `pool`.
+        // Drain queued joins and pending closes under `shared.lock()` so a
+        // `join()` followed by `close()` cannot split across the two queues.
+        closes.clear();
         {
             let mut state = shared.lock();
             pending.extend(state.queue.drain(..));
+            wake.drain_closes(&mut closes);
         }
         for cmd in pending.drain(..) {
             if !pool.add(&epoll, cmd.id, cmd.client, cmd.dest, cmd.opts) {
                 release(1);
             }
         }
-        closes.clear();
-        wake.drain_closes(&mut closes);
         for id in closes.drain(..) {
             if pool.close_one(&epoll, id, EndReason::Closed) {
                 release(1);
