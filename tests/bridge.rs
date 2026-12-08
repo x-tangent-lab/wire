@@ -206,19 +206,20 @@ fn close_immediately_after_join_is_never_lost() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let bridge = Arc::new(Bridge::new(Config::new().max_connections(64)).unwrap());
+    let bridge = Bridge::new(Config::new().max_connections(64)).unwrap();
 
-    // Keep the bridge loop waking continuously so `join` + `close` races with it.
+    // Keep the bridge loop waking continuously on one active pair so `join` +
+    // `close` races with it without ever starving `max_connections`.
+    let (mut ping_a, bridge_a) = UnixStream::pair().unwrap();
+    let (bridge_b, mut ping_b) = UnixStream::pair().unwrap();
+    bridge.join(bridge_a, bridge_b).unwrap();
     let stop_churn = Arc::new(AtomicBool::new(false));
     let churn_flag = Arc::clone(&stop_churn);
-    let churn_bridge = Arc::clone(&bridge);
     let churn = thread::spawn(move || {
+        let mut buf = [0u8; 1];
         while !churn_flag.load(Ordering::Relaxed) {
-            if let Ok((a1, a2)) = UnixStream::pair()
-                && let Ok((b1, b2)) = UnixStream::pair()
-                && churn_bridge.join(a2, b1).is_ok()
-            {
-                drop((a1, b2));
+            if ping_a.write_all(b"x").is_err() || ping_b.read_exact(&mut buf).is_err() {
+                break;
             }
         }
     });
@@ -244,6 +245,5 @@ fn close_immediately_after_join_is_never_lost() {
 
     stop_churn.store(true, Ordering::Relaxed);
     churn.join().unwrap();
-    let bridge = Arc::try_unwrap(bridge).unwrap();
     assert_eq!(bridge.drain(Some(PATIENCE)).active, 0);
 }
