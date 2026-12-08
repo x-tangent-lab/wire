@@ -68,7 +68,7 @@ wire -c forward.toml --unset forwards.web --print-config
 
 **Live reload (`SIGHUP`) & control socket (`--control`)**
 
-- **`SIGHUP` reloads `-c`/`--config` files only:** when started with one or more config files, `SIGHUP` re-parses them (with the original startup environment and CLI overrides), hot-swaps target/limit changes and Unix socket `mode` permissions in place with zero listener downtime, adds new forwards, drops removed config forwards, and leaves control-added forwards untouched. Invalid configs or bind errors are logged to `stderr` while keeping all running forwards alive. If no config file was given at startup, `SIGHUP` prints `SIGHUP ignored: no config file was given` and changes nothing.
+- **`SIGHUP` reloads `-c`/`--config` files only:** when started with one or more config files, `SIGHUP` re-parses them (with the original startup environment and CLI overrides), hot-swaps target/limit changes, Unix socket `mode` permissions, and same-address renames in place with zero listener downtime, binds new and moved listeners upfront before stopping old ones, drops removed config forwards, and leaves control-added forwards untouched. Invalid configs or upfront bind errors are logged to `stderr` while keeping all running forwards untouched (same-address rebinds stop the old listener before rebinding). If no config file was given at startup, `SIGHUP` prints `SIGHUP ignored: no config file was given` and changes nothing.
 - **`--control <path>` line protocol** (usable with `nc -U`, `socat`, or any Unix socket client):
   - `add <name> listen=<place> to=<target> [<key>=<value>...]` → `ok <name> <place>` or `err <reason>`
   - `drop <name> [drain=<duration>]` → `ok <name>` or `err <reason>`

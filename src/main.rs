@@ -217,6 +217,34 @@ impl ListenerSpec {
             && self.workers == other.workers
             && self.idle == other.idle
     }
+
+    fn same_endpoint(&self, other: &ListenerSpec) -> bool {
+        self.listen == other.listen && self.protocol == other.protocol
+    }
+
+    /// Whether binding `other` could collide with an already-bound `self` on
+    /// this host.
+    fn conflicts_with(&self, other: &ListenerSpec) -> bool {
+        if self.protocol != other.protocol {
+            return false;
+        }
+        match (&self.listen, &other.listen) {
+            (Listen::Path(a), Listen::Path(b)) => a == b,
+            (Listen::Vsock(a), Listen::Vsock(b)) => {
+                a.port != vsock::PORT_ANY
+                    && b.port != vsock::PORT_ANY
+                    && a.port == b.port
+                    && (a.cid == b.cid || a.cid == vsock::CID_ANY || b.cid == vsock::CID_ANY)
+            }
+            (Listen::Address(a), Listen::Address(b)) => {
+                a.port() != 0
+                    && b.port() != 0
+                    && a.port() == b.port()
+                    && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The limit on connecting of a forward that names none.
@@ -445,8 +473,9 @@ impl Manager {
     }
 
     /// Reloads configuration files on `SIGHUP`, preserving control-added
-    /// forwards and leaving running forwards untouched if the new config or
-    /// any new bind fails.
+    /// forwards, carrying over listeners across same-address renames, and
+    /// binding non-conflicting new/moved listeners upfront before mutating
+    /// running forwards.
     fn reload(
         &mut self,
         args: &[OsString],
@@ -467,17 +496,18 @@ impl Manager {
         let next = check_all(parsed.value.forwards)?;
 
         // Classify config changes before mutating any running forward.
+        let mut removed_names: Vec<String> = self
+            .forwards
+            .iter()
+            .filter(|(name, active)| !active.from_control && !next.contains_key(*name))
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut to_add: Vec<(String, Checked)> = Vec::new();
-        let mut to_rebind: Vec<(String, Checked)> = Vec::new();
+        let mut to_rename: Vec<(String, String)> = Vec::new();
         let mut to_hotswap: Vec<(String, Route)> = Vec::new();
         let mut to_chmod: Vec<(String, PathBuf, u32)> = Vec::new();
-        let mut to_remove: Vec<String> = Vec::new();
+        let mut rebind_candidates: Vec<(String, String, Checked)> = Vec::new();
 
-        for (name, active) in &self.forwards {
-            if !active.from_control && !next.contains_key(name) {
-                to_remove.push(name.clone());
-            }
-        }
         for (name, spec) in next {
             match self.forwards.get(&name) {
                 None => to_add.push((name, spec)),
@@ -512,99 +542,193 @@ impl Manager {
                         to_hotswap.push((name, spec.route));
                     }
                 }
-                Some(_) => to_rebind.push((name, spec)),
+                Some(_) => rebind_candidates.push((name.clone(), name, spec)),
             }
         }
 
-        // Bind brand-new forwards upfront; if any fail, abort cleanly with
-        // zero effect on existing forwards.
-        let bound_new = to_add
-            .into_iter()
-            .map(|(name, spec)| Taken::new(spec).map(|taken| (name, taken)))
-            .collect::<Result<Vec<_>, String>>()?;
+        // Match removed and added forwards sharing an endpoint so renames
+        // keep their listener when binding settings match (or rebind cleanly).
+        let mut fresh_add: Vec<(String, Checked)> = Vec::new();
+        for (new_name, spec) in to_add {
+            let matched = removed_names.iter().position(|old_name| {
+                self.forwards
+                    .get(old_name)
+                    .is_some_and(|active| active.listener_spec.same_endpoint(&spec.listener_spec))
+            });
+            let Some(pos) = matched else {
+                fresh_add.push((new_name, spec));
+                continue;
+            };
+            let old_name = removed_names.remove(pos);
+            let active = &self.forwards[&old_name];
+            if active.listener_spec == spec.listener_spec {
+                to_rename.push((old_name, new_name.clone()));
+                let current = active
+                    .route
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if current != spec.route {
+                    to_hotswap.push((new_name, spec.route));
+                }
+            } else if active.listener_spec.same_binding(&spec.listener_spec)
+                && let (Listen::Path(path), Some(bits)) =
+                    (&spec.listener_spec.listen, spec.listener_spec.mode)
+            {
+                to_rename.push((old_name, new_name.clone()));
+                to_chmod.push((new_name.clone(), path.clone(), bits));
+                let current = active
+                    .route
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if current != spec.route {
+                    to_hotswap.push((new_name, spec.route));
+                }
+            } else {
+                rebind_candidates.push((old_name, new_name, spec));
+            }
+        }
 
-        // Apply Unix socket permission updates in place (zero downtime).
+        // Bind any new or moved listener upfront unless it targets an endpoint
+        // vacated by this reload.
+        let vacated_specs: Vec<ListenerSpec> = removed_names
+            .iter()
+            .chain(rebind_candidates.iter().map(|(old, _, _)| old))
+            .filter_map(|name| self.forwards.get(name).map(|a| a.listener_spec.clone()))
+            .collect();
+        let conflicts_vacated =
+            |spec: &ListenerSpec| vacated_specs.iter().any(|old| old.conflicts_with(spec));
+
+        let mut to_bind_upfront: Vec<(Option<String>, String, Checked)> = Vec::new();
+        let mut to_bind_after_stop: Vec<(Option<String>, String, Checked)> = Vec::new();
+        for (name, spec) in fresh_add {
+            if conflicts_vacated(&spec.listener_spec) {
+                to_bind_after_stop.push((None, name, spec));
+            } else {
+                to_bind_upfront.push((None, name, spec));
+            }
+        }
+        for (old_name, new_name, spec) in rebind_candidates {
+            if conflicts_vacated(&spec.listener_spec) {
+                to_bind_after_stop.push((Some(old_name), new_name, spec));
+            } else {
+                to_bind_upfront.push((Some(old_name), new_name, spec));
+            }
+        }
+
+        // Bind and start upfront forwards before touching any running forward;
+        // any failure here leaves all running forwards untouched.
+        let bound_upfront = to_bind_upfront
+            .into_iter()
+            .map(|(old, new, spec)| Taken::new(spec).map(|taken| (old, new, taken)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut started_upfront: Vec<(Option<String>, String, ActiveForward)> =
+            Vec::with_capacity(bound_upfront.len());
+        for (old, new, taken) in bound_upfront {
+            started_upfront.push((old, new, taken.serve(self.output.clone(), false)?));
+        }
+
+        // Apply zero-downtime renames, Unix permission updates, and hot-swaps.
+        let mut failures: Vec<String> = Vec::new();
+        for (old_name, new_name) in to_rename {
+            if let Some(active) = self.forwards.remove(&old_name) {
+                self.forwards.insert(new_name, active);
+            }
+        }
         for (name, path, bits) in to_chmod {
             if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(bits)) {
-                eprintln!(
-                    "wire: reload failed to chmod `{name}` ({}): {error}",
-                    path.display()
-                );
+                failures.push(format!("chmod `{name}` ({}): {error}", path.display()));
             } else if let Some(active) = self.forwards.get_mut(&name) {
                 active.listener_spec.mode = Some(bits);
             }
         }
-
-        // Apply hot-swaps (zero listener downtime).
         for (name, route) in to_hotswap {
             if let Some(active) = self.forwards.get(&name) {
                 *active.route.write().unwrap_or_else(PoisonError::into_inner) = route;
             }
         }
 
-        // Stop removed config forwards.
-        for name in to_remove {
+        // Install upfront-started forwards and stop/drain all vacated ones concurrently.
+        let mut to_stop: Vec<ActiveForward> = Vec::new();
+        for name in removed_names {
             if let Some(active) = self.forwards.remove(&name) {
-                active.stop(drain);
+                to_stop.push(active);
             }
         }
-
-        // Rebind forwards whose listener configuration changed.
-        for (name, spec) in to_rebind {
-            if let Some(old) = self.forwards.remove(&name) {
-                old.stop(drain);
+        for (old_name, new_name, active) in started_upfront {
+            if let Some(old_name) = old_name
+                && let Some(old) = self.forwards.remove(&old_name)
+            {
+                to_stop.push(old);
             }
+            self.forwards.insert(new_name, active);
+        }
+        for (old_name, _, _) in &to_bind_after_stop {
+            if let Some(old_name) = old_name
+                && let Some(old) = self.forwards.remove(old_name)
+            {
+                to_stop.push(old);
+            }
+        }
+        stop_forwards(to_stop, drain);
+
+        // Bind forwards targeting endpoints just vacated above.
+        for (_, new_name, spec) in to_bind_after_stop {
             match Taken::new(spec).and_then(|t| {
                 t.serve(self.output.clone(), false)
                     .map_err(|err| err.to_string())
             }) {
                 Ok(active) => {
-                    self.forwards.insert(name, active);
+                    self.forwards.insert(new_name, active);
                 }
                 Err(error) => {
-                    eprintln!("wire: reload failed to rebind `{name}`: {error}");
+                    failures.push(format!("rebind `{new_name}`: {error}"));
                 }
             }
         }
 
-        // Start newly bound forwards.
-        for (name, taken) in bound_new {
-            let active = taken.serve(self.output.clone(), false)?;
-            self.forwards.insert(name, active);
+        if !failures.is_empty() {
+            return Err(failures.join("; ").into());
         }
-
         self.output.reloaded();
         Ok(())
     }
 
     fn stop_all(mut self, drain: Option<Duration>) {
         let active: Vec<ActiveForward> = std::mem::take(&mut self.forwards).into_values().collect();
-        if let Some(limit) = drain {
-            let deadline = Instant::now().checked_add(limit);
-            let mut sockets = Vec::new();
-            let mut servings = Vec::new();
-            for item in active {
-                servings.extend(item.servings);
-                if let Some(file) = item._socket {
-                    sockets.push(file);
-                }
-            }
-            thread::scope(|scope| {
-                for serving in servings {
-                    scope.spawn(move || {
-                        let left = deadline
-                            .map(|d| d.saturating_duration_since(Instant::now()))
-                            .unwrap_or(limit);
-                        serving.drain(Some(left));
-                    });
-                }
-            });
-            drop(sockets);
-        } else {
-            for item in active {
-                item.stop(None);
+        stop_forwards(active, drain);
+    }
+}
+
+/// Stops or concurrently drains `active` forwards under one shared deadline.
+fn stop_forwards(active: Vec<ActiveForward>, drain: Option<Duration>) {
+    if active.is_empty() {
+        return;
+    }
+    if let Some(limit) = drain {
+        let deadline = Instant::now().checked_add(limit);
+        let mut sockets = Vec::new();
+        let mut servings = Vec::new();
+        for item in active {
+            servings.extend(item.servings);
+            if let Some(file) = item._socket {
+                sockets.push(file);
             }
         }
+        thread::scope(|scope| {
+            for serving in servings {
+                scope.spawn(move || {
+                    let left = deadline
+                        .map(|d| d.saturating_duration_since(Instant::now()))
+                        .unwrap_or(limit);
+                    serving.drain(Some(left));
+                });
+            }
+        });
+        drop(sockets);
+    } else {
+        drop(active);
     }
 }
 
@@ -635,25 +759,7 @@ impl ActiveForward {
     }
 
     fn stop(self, drain: Option<Duration>) {
-        let ActiveForward {
-            servings, _socket, ..
-        } = self;
-        if let Some(limit) = drain {
-            let deadline = Instant::now().checked_add(limit);
-            thread::scope(|scope| {
-                for serving in servings {
-                    scope.spawn(move || {
-                        let left = deadline
-                            .map(|d| d.saturating_duration_since(Instant::now()))
-                            .unwrap_or(limit);
-                        serving.drain(Some(left));
-                    });
-                }
-            });
-        } else {
-            drop(servings);
-        }
-        drop(_socket);
+        stop_forwards(vec![self], drain);
     }
 }
 
