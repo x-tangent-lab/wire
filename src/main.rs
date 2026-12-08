@@ -5,6 +5,7 @@
 //! `SIGINT` or `SIGTERM`.
 
 mod control;
+mod output;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -36,6 +37,7 @@ use wire::vsock::{self, VsockListener, VsockStream};
 use wire::{Config, Connection, Keepalive, Serving, Stats, Stream, tcp, udp, unix};
 
 use crate::control::ControlServer;
+use crate::output::Output;
 
 /// Serve sockets and forward each connection to another address.
 #[derive(Clic)]
@@ -217,85 +219,6 @@ impl ListenerSpec {
     }
 }
 
-/// Formatting and verbosity settings for stdout event lines.
-#[derive(Clone, Copy)]
-struct Output {
-    quiet: bool,
-    json: bool,
-}
-
-impl Output {
-    fn listening(self, place: &str) {
-        if self.quiet {
-            return;
-        }
-        if self.json {
-            say(&format!(
-                r#"{{"event":"listening","place":"{}"}}"#,
-                json_escape(place)
-            ));
-        } else {
-            say(&format!("listening on {place}"));
-        }
-    }
-
-    fn joined(self, place: &str, number: u64) {
-        if self.quiet {
-            return;
-        }
-        if self.json {
-            say(&format!(
-                r#"{{"event":"joined","place":"{}","connection":{number}}}"#,
-                json_escape(place)
-            ));
-        } else {
-            say(&format!("{place} {number} joined"));
-        }
-    }
-
-    fn ended(self, place: &str, number: u64, sent: u64, received: u64) {
-        if self.quiet {
-            return;
-        }
-        if self.json {
-            say(&format!(
-                r#"{{"event":"ended","place":"{}","connection":{number},"sent":{sent},"received":{received}}}"#,
-                json_escape(place)
-            ));
-        } else {
-            say(&format!(
-                "{place} {number} ended sent {sent} received {received}"
-            ));
-        }
-    }
-
-    fn unreachable(self, place: &str, number: u64, error: &io::Error) {
-        if self.quiet {
-            return;
-        }
-        if self.json {
-            say(&format!(
-                r#"{{"event":"unreachable","place":"{}","connection":{number},"error":"{}"}}"#,
-                json_escape(place),
-                json_escape(&error.to_string())
-            ));
-        } else {
-            say(&format!("{place} {number} unreachable: {error}"));
-        }
-    }
-
-    fn reloaded(self) {
-        if self.quiet {
-            return;
-        }
-        if self.json {
-            say(r#"{"event":"reloaded"}"#);
-        } else {
-            say("reloaded");
-        }
-    }
-}
-
 /// The limit on connecting of a forward that names none.
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 
@@ -322,10 +245,8 @@ fn main() -> ExitCode {
         eprintln!("wire: {warning}");
     }
     let has_config_files = !parsed.files.is_empty();
-    let output = Output {
-        quiet: parsed.value.verbosity.level == LogLevel::Quiet,
-        json: matches!(parsed.value.format, Format::Json),
-    };
+    let quiet = parsed.value.verbosity.level == LogLevel::Quiet;
+    let json = matches!(parsed.value.format, Format::Json);
     let drain = parsed.value.drain.map(|s| s.0);
     let control_path = parsed
         .value
@@ -333,9 +254,9 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|p| p.0.components().collect::<PathBuf>());
 
-    // Block SIGINT, SIGTERM, and SIGHUP before any serving thread is spawned
-    // so every thread inherits the mask and this thread receives them via
-    // `signalfd`.
+    // Block SIGINT, SIGTERM, and SIGHUP before any serving or writer thread is
+    // spawned so every thread inherits the mask and this thread receives them
+    // via `signalfd`.
     let signals = match watch_signals() {
         Ok(fd) => fd,
         Err(error) => {
@@ -344,8 +265,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let (mut manager, mut control_server) =
-        match startup(parsed.value, control_path.as_deref(), output) {
+    let (mut manager, mut control_server, output) =
+        match startup(parsed.value, control_path.as_deref(), quiet, json) {
             Ok(started) => started,
             Err(error) => {
                 eprintln!("wire: {error}");
@@ -363,17 +284,19 @@ fn main() -> ExitCode {
         drain,
     );
 
-    // Stop forwards and drop the control server cleanly.
+    // Stop forwards, drop the control server, and flush queued stdout lines.
     drop(control_server);
     manager.stop_all(drain);
+    output.finish();
     ExitCode::SUCCESS
 }
 
 fn startup(
     serve: Serve,
     control_path: Option<&Path>,
-    output: Output,
-) -> Result<(Manager, Option<ControlServer>), Box<dyn Error>> {
+    quiet: bool,
+    json: bool,
+) -> Result<(Manager, Option<ControlServer>, Output), Box<dyn Error>> {
     if serve.forwards.is_empty() && control_path.is_none() {
         return Err("`forwards` must not be empty without `--control`".into());
     }
@@ -390,12 +313,13 @@ fn startup(
         }
         None => None,
     };
-    let mut manager = Manager::new(output, control.is_some());
+    let output = Output::new(quiet, json)?;
+    let mut manager = Manager::new(output.clone(), control.is_some());
     for (name, item) in taken {
-        let active = item.serve(output, false)?;
+        let active = item.serve(output.clone(), false)?;
         manager.forwards.insert(name, active);
     }
-    Ok((manager, control))
+    Ok((manager, control, output))
 }
 
 fn run_event_loop(
@@ -468,7 +392,7 @@ impl Manager {
     pub(crate) fn add_control(&mut self, name: String, checked: Checked) -> Result<String, String> {
         let taken = Taken::new(checked)?;
         let active = taken
-            .serve(self.output, true)
+            .serve(self.output.clone(), true)
             .map_err(|err| err.to_string())?;
         let place = active.place.to_string();
         self.forwards.insert(name, active);
@@ -630,9 +554,10 @@ impl Manager {
             if let Some(old) = self.forwards.remove(&name) {
                 old.stop(drain);
             }
-            match Taken::new(spec)
-                .and_then(|t| t.serve(self.output, false).map_err(|err| err.to_string()))
-            {
+            match Taken::new(spec).and_then(|t| {
+                t.serve(self.output.clone(), false)
+                    .map_err(|err| err.to_string())
+            }) {
                 Ok(active) => {
                     self.forwards.insert(name, active);
                 }
@@ -644,7 +569,7 @@ impl Manager {
 
         // Start newly bound forwards.
         for (name, taken) in bound_new {
-            let active = taken.serve(self.output, false)?;
+            let active = taken.serve(self.output.clone(), false)?;
             self.forwards.insert(name, active);
         }
 
@@ -974,10 +899,11 @@ impl Taken {
                     let from = Arc::clone(&from);
                     let route = Arc::clone(&route);
                     let seq = Arc::clone(&seq);
+                    let output = output.clone();
                     let each = move |connection: tcp::Connection| {
                         let number = next_number(&seq, total_workers, connection.number());
                         let snapshot = route.read().unwrap_or_else(PoisonError::into_inner).clone();
-                        carry(connection, number, &from, &snapshot, output);
+                        carry(connection, number, &from, &snapshot, output.clone());
                     };
                     servings.push(tcp::serve(
                         listener,
@@ -1006,7 +932,7 @@ impl Taken {
                         .read()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
-                    carry(connection, number, &from_cb, &snapshot, output);
+                    carry(connection, number, &from_cb, &snapshot, output.clone());
                 };
                 let serving = unix::serve(
                     listener,
@@ -1037,7 +963,7 @@ impl Taken {
                         .read()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
-                    carry(connection, number, &from_cb, &snapshot, output);
+                    carry(connection, number, &from_cb, &snapshot, output.clone());
                 };
                 let serving = vsock::serve(
                     listener,
@@ -1069,6 +995,7 @@ impl Taken {
                     let from = Arc::clone(&from);
                     let route = Arc::clone(&route);
                     let seq = Arc::clone(&seq);
+                    let output = output.clone();
                     let each = move |mut connection: udp::Connection| {
                         let number = next_number(&seq, total_workers, connection.number());
                         let snapshot = route.read().unwrap_or_else(PoisonError::into_inner).clone();
@@ -1088,9 +1015,15 @@ impl Taken {
                                     connection = connection.max_bytes(b);
                                 }
                                 let place = Arc::clone(&from);
+                                let end_output = output.clone();
                                 connection
                                     .on_end(move |ended| {
-                                        output.ended(&place, number, ended.sent, ended.received);
+                                        end_output.ended(
+                                            &place,
+                                            number,
+                                            ended.sent,
+                                            ended.received,
+                                        );
                                     })
                                     .join(reached);
                             }
@@ -1328,29 +1261,4 @@ fn read_signal(signals: &OwnedFd) -> Option<u32> {
             Err(_) => return None,
         }
     }
-}
-
-/// Escapes a string for JSON output without pulling in `serde`.
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Prints one line. A reader that has left is not an error.
-fn say(line: &str) {
-    let _ = writeln!(io::stdout(), "{line}");
 }

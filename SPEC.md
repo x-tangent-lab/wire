@@ -72,7 +72,7 @@ Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
 **Global options & CLI shortcuts**
 
 - `-q`, `--quiet`: suppress normal stdout output (`clic::Verbosity`).
-- `--format text|json`: plain text lines (default) or NDJSON events (`clic::Format`).
+- `--format text|json`: plain text lines (default) or NDJSON events (`clic::Format`), written asynchronously on a dedicated stdout thread with a 4,096-line bounded queue so a slow or stalled stdout reader never blocks forwarding or shutdown. When the queue is full, new lines are dropped and counted, emitting `dropped N lines` (or `{"event":"dropped","count":N}`) once space opens.
 - `-d`, `--drain <duration>`: on `SIGINT`/`SIGTERM`, gracefully drain all forwards concurrently for up to `<duration>` before force-closing.
 - `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `add`, `drop`, `list`, and `stats` commands (also allows starting with zero initial forwards).
 - Single-forward shortcuts via `#[clic(remap(...))]` (`forwards.default.*`): `-l`/`--listen`, `-t`/`--to`, `-p`/`--protocol`, `-w`/`--workers`, `--max-connections`, `--connect-limit`, `--idle`, `--max-duration`, `--max-bytes`, `--keepalive`, `--source`, `--mode`.
@@ -123,6 +123,7 @@ Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
 - `src/datagram.rs`: pre-allocated `recvmmsg(2)` ingress batch receiver and zero-copy `recvmmsg(2)`/`sendmmsg(2)` reply slab with `IP_PKTINFO`/`IPV6_RECVPKTINFO`.
 - `src/udp.rs`: single-`epoll` UDP server with `recvmmsg`/`sendmmsg` batching, per-connection limits, `stats`, `close`, `drain`, `bind_reuseport`, and `connect_from`.
 - `src/main.rs`: `wire` CLI via `clic` 1.2 (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
+- `src/output.rs`: CLI-only bounded non-blocking stdout event writer thread with drop counting and bounded shutdown flush.
 - `src/control.rs`: CLI-only non-blocking multiplexed owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
 - `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `trial/mod.rs`.
 
