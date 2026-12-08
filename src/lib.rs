@@ -236,6 +236,44 @@ impl Counters {
     }
 }
 
+/// Clonable, thread-safe handle to a running or draining [`Serving`] or
+/// [`Bridge`].
+///
+/// Allows reading live counters, evicting individual connections, or
+/// escalating an in-progress `drain` to an immediate stop from another thread.
+#[derive(Debug, Clone)]
+pub struct Handle {
+    wake: Arc<Wake>,
+    counters: Arc<Counters>,
+}
+
+impl Handle {
+    pub(crate) fn new(wake: Arc<Wake>, counters: Arc<Counters>) -> Handle {
+        Handle { wake, counters }
+    }
+
+    /// Returns a live snapshot of connection and byte counters.
+    pub fn stats(&self) -> Stats {
+        self.counters.snapshot()
+    }
+
+    /// Requests immediate closure of active connection `number` (pre-join or
+    /// joined), invoking its `on_end` callback with [`EndReason::Closed`] if
+    /// joined. Non-blocking and a no-op if `number` has already ended.
+    pub fn close(&self, number: u64) {
+        self.wake.request_close(number);
+    }
+
+    /// Requests immediate shutdown without blocking.
+    ///
+    /// Stops a running server or bridge, or escalates an in-progress `drain`
+    /// so its draining thread finishes shutting down remaining connections,
+    /// runs every `on_end`, and returns final [`Stats`].
+    pub fn stop(&self) {
+        self.wake.stop();
+    }
+}
+
 /// A socket that is being served.
 ///
 /// Dropping it stops the serving immediately: the socket closes, every
@@ -263,6 +301,13 @@ impl Serving {
             counters,
             serving: Some(serving),
         })
+    }
+
+    /// Returns a clonable handle to observe counters, close individual
+    /// connections, or escalate an in-progress [`drain`](Self::drain) to an
+    /// immediate stop from another thread.
+    pub fn handle(&self) -> Handle {
+        Handle::new(Arc::clone(&self.wake), Arc::clone(&self.counters))
     }
 
     /// Returns a live snapshot of connection and byte counters.
