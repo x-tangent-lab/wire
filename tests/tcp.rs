@@ -831,6 +831,9 @@ fn handle_closes_connections_and_escalates_active_drain() {
     let (peer_tx, peer_rx) = mpsc::channel();
     let (addr, serving) = serve(LOOPBACK, 16, move |connection| {
         let id = connection.number();
+        if id > 2 {
+            return;
+        }
         let (dest, peer) = UnixStream::pair().unwrap();
         let _ = peer_tx.send(peer);
         let ended_tx = ended_tx.clone();
@@ -865,6 +868,10 @@ fn handle_closes_connections_and_escalates_active_drain() {
     // Close connection #1 via `Handle` while draining.
     handle.close(1);
     assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok((1, EndReason::Closed)));
+    let deadline = Instant::now() + PATIENCE;
+    while handle.stats().active != 1 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(handle.stats().active, 1);
 
     // Escalate the unbounded drain via `Handle::stop`.
