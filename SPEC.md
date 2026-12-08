@@ -129,7 +129,7 @@ Root command driven by `clic` 2.0 (`#[derive(Clic)]`, `overrides = "both"`).
 
 ## Decisions
 
-- **Upgraded `clic` to `v2.0.0`.** On 8 December 2026 the owner requested upgrading the optional `command` dependency from `clic` `v1.2.0` to `v2.0.0`.
+- **Upgraded `clic` to `v2.0.0` and `v1.1.1`.** On 8 December 2026 the owner requested upgrading the optional `command` dependency from `clic` `v1.2.0` to `v2.0.0` and releasing `v1.1.1`.
 
 - **Hardening, `Handle`, non-blocking stdout/drains, and `v1.1.0`.** On 7 December 2026 the owner approved adding a clonable, thread-safe `Handle` (`stats()`, `close(number)`, `stop()`) on `Serving` and `Bridge`, decoupling command stdout onto a bounded writer thread that logs drop counts, carrying over listeners across same-address reload renames and binding non-conflicting moves upfront, running command drains off the main loop with second-signal escalation, requiring `vsock_loopback` under `CI`, clarifying the command-vs-library rule in `AGENTS.md`, and releasing `v1.1.0`.
 
