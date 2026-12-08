@@ -45,7 +45,7 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and an optional command (`--features command`) that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI arguments, powered by `clic` 1.2. It listens at each address that the configuration names, carries each connection to the address named for it, supports `SIGHUP` config-file reload and an optional `--control` Unix socket, and shuts down cleanly on `SIGINT`/`SIGTERM`.
+The crate is a library, and an optional command (`--features command`) that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI arguments, powered by `clic` 2.0. It listens at each address that the configuration names, carries each connection to the address named for it, supports `SIGHUP` config-file reload and an optional `--control` Unix socket, and shuts down cleanly on `SIGINT`/`SIGTERM`.
 
 ```text
 wire -l 127.0.0.1:8080 -t 127.0.0.1:9000
@@ -69,7 +69,7 @@ listening on 127.0.0.1:5353/udp
 127.0.0.1:8080 2 unreachable: Connection refused (os error 111)
 ```
 
-**In a build**, the default crate is the library alone, depending only on `libc` and `rustix`. Enabling feature `command` (e.g. `cargo build --features command` or `cargo install --features command`) builds the `wire` binary using `clic` 1.2 (zero-`serde`) and `humantime`.
+**In a build**, the default crate is the library alone, depending only on `libc` and `rustix`. Enabling feature `command` (e.g. `cargo build --features command` or `cargo install --features command`) builds the `wire` binary using `clic` 2.0 (zero-`serde`) and `humantime`.
 
 ## Requirements
 

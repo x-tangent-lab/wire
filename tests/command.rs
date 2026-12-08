@@ -150,7 +150,7 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
 
 /// JSON config files, bare `key=value` overrides, `--unset`, built-in
 /// `--help`/`--print-config` meta-flags, and exit code 2 on CLI usage errors
-/// all work via `clic` 1.2.
+/// all work via `clic` 2.0.
 #[test]
 fn supports_json_config_unset_bare_overrides_and_meta_flags() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -1203,7 +1203,7 @@ fn control_socket_survives_adversarial_clients_and_churn() {
 
 /// Shortened CLI arguments (`-l`/`-t`/`-p`/`-w`/`-d`/`--idle`/`--mode` for
 /// the default forward and `--f.<name>.*` / `f.<name>.*` for named forwards)
-/// work end-to-end via `clic` 1.2 remapping.
+/// work end-to-end via `clic` 2.0 remapping.
 #[test]
 fn shortened_cli_flags_and_f_prefix_work_end_to_end() {
     use std::os::unix::fs::PermissionsExt;
