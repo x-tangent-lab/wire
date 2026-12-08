@@ -702,3 +702,42 @@ fn max_bytes_ends_session_immediately_mid_batch() {
 
     drop(serving);
 }
+
+/// `Handle::stop` escalates an unbounded UDP `Serving::drain(None)` immediately
+/// and invokes `on_end` with `EndReason::Stopped`.
+#[test]
+fn handle_escalates_udp_drain_immediately() {
+    let shout = Shout::at("127.0.0.1:0");
+    let to = shout.address;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let served = socket.local_addr().unwrap();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let serving = udp::serve(
+        socket,
+        Config::new().max_connections(16).idle(NEVER_QUIET),
+        move |connection| {
+            let ended_tx = ended_tx.clone();
+            connection
+                .on_end(move |ended| {
+                    let _ = ended_tx.send(ended.reason);
+                })
+                .join(toward(to));
+        },
+    )
+    .unwrap();
+
+    let handle = serving.handle();
+    let sender = toward(served);
+    assert_eq!(ask(&sender, b"ping"), b"PING");
+    assert_eq!(handle.stats().active, 1);
+
+    let draining = thread::spawn(move || serving.drain(None));
+    thread::sleep(Duration::from_millis(30));
+
+    let started = Instant::now();
+    handle.stop();
+    let stats = draining.join().unwrap();
+    assert!(started.elapsed() < PATIENCE);
+    assert_eq!(stats.active, 0);
+    assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok(EndReason::Stopped));
+}

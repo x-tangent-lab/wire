@@ -24,6 +24,7 @@ This describes the crate on 7 December 2026.
 - Serving starts one `epoll` loop thread owning the socket and all joined connections, and returns a `Serving` handle at once.
 - Every watched socket is non-blocking; an `eventfd` wakes the loop for queued handoffs, single-connection closes, graceful drain, and immediate stop.
 - Each new connection runs the caller's synchronous decision function on an auto-scaling cached worker pool (`src/workers.rs`). Warm threads are reused under traffic, scaled up on demand without head-of-line blocking, catch panics (emitting `Event::DecisionPanicked` while recovering the slot and keeping the worker warm), and retire after 5 seconds idle.
+- `Serving::handle()` and `Bridge::handle()` return a clonable, thread-safe `Handle` (`stats()`, `close(number)`, `stop()`) to observe counters, evict connections, or escalate an in-progress `drain` to an immediate stop from another thread.
 - `Serving::stats()` and `Bridge::stats()` return live `#[non_exhaustive]` atomic snapshots (`active`, `accepted`, `joined`, `sent`, `received`).
 - `Serving::close(number)` and `Bridge::close(number)` non-blockingly evict a single active connection (pre-join or joined), invoking `on_end` with `EndReason::Closed` if joined.
 - `on_end` receives a `#[non_exhaustive]` `Ended` summary (`sent`, `received`, `duration`, `reason: EndReason`) and is panic-isolated so a callback panic cannot terminate the `epoll` loop.
@@ -61,7 +62,7 @@ This describes the crate on 7 December 2026.
 - `unix::{serve, Connection}`
 - `vsock::{serve, Addr, ParseAddrError, VsockListener, VsockStream, Connection, CID_ANY, CID_HYPERVISOR, CID_LOCAL, CID_HOST, PORT_ANY}`
 - `udp::{serve, bind_reuseport, connect_from, Connection}`
-- Root exports: `Config`, `Event`, `Serving`, `Stats`, `Ended`, `EndReason`, `Keepalive`, `Bridge`, `Pair`, `JoinError`, `JoinErrorKind`, `Connection`, `Stream`.
+- Root exports: `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Keepalive`, `Bridge`, `Pair`, `JoinError`, `JoinErrorKind`, `Connection`, `Stream`.
 - Default build (`default = []`) is library-only, depending on `libc` and `rustix` alone. Optional feature `command` builds the `wire` binary using `clic` 1.2 (zero-`serde`) and `humantime`.
 
 ## The command
@@ -109,7 +110,7 @@ Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
 
 ## Files
 
-- `src/lib.rs`: crate root (`#![doc = include_str!("../README.md")]`), `Config`, `Event`, `Serving`, `Stats`, `Ended`, `EndReason`, `Counters`, `Wake`, `OnEnd`, public re-exports.
+- `src/lib.rs`: crate root (`#![doc = include_str!("../README.md")]`), `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Counters`, `Wake`, `OnEnd`, public re-exports.
 - `src/idle.rs`: shared lazy-repush min-heap (`Deadlines`) tracking per-connection `(idle, max_duration)` expirations and `epoll` timeouts.
 - `src/workers.rs`: auto-scaling, idle-expiring cached thread pool for callers' synchronous decision functions with panic recovery and `Event` reporting.
 - `src/copy.rs`: shared-pipe `splice(2)` transfer engine with backpressure spill buffers, `read`/`write` fallback, and exact `max_bytes` capping.
@@ -126,6 +127,8 @@ Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
 - `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `trial/mod.rs`.
 
 ## Decisions
+
+- **Clonable `Handle` for drain escalation (`Serving::handle` / `Bridge::handle`).** On 7 December 2026 the owner approved adding a clonable, thread-safe `Handle` (`stats()`, `close(number)`, `stop()`) so callers — including the `wire` command during background drains and second-signal shutdown — can observe counters, close connections, or escalate an in-progress `drain` to an immediate stop without breaking `1.0` signatures.
 
 - **`1.0.0` SemVer API freeze, optional CLI feature, and `clic` 1.2 shortened flags.** On 7 December 2026 the owner approved freezing `wire` `1.0.0` with `Config` builders across all `serve`/`Bridge::new` entrypoints, `#[non_exhaustive]` on `Stats`/`Keepalive`/`Ended`/`EndReason`/`Event`/`JoinErrorKind`, `Ended` summaries in `on_end`, server-level `Config::on_event`, single-connection `Serving::close` / `Bridge::close`, symmetric `prepend_to_client` / `Pair::prepend_to_a`, typed `JoinError`, `OwnedFd`/`try_clone` on `vsock` types, making `command` opt-in (`default = []`) so library consumers pull only `libc` + `rustix`, and upgrading `clic` to `v1.2.0` with top-level `-l`/`-t`/`-p`/`-w`/`-d` and `f.*` CLI shortcuts.
 

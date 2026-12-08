@@ -19,7 +19,7 @@ use crate::idle::{self, Deadlines};
 use crate::socket::Keepalive;
 use crate::stream::Stream;
 use crate::stream::carried::Carried;
-use crate::{Config, Counters, EndReason, Ended, OnEnd, Stats, Wake, invoke_on_end};
+use crate::{Config, Counters, EndReason, Ended, Handle, OnEnd, Stats, Wake, invoke_on_end};
 
 /// Token for the `eventfd` that wakes the `epoll` loop.
 pub(crate) const WAKE: u64 = 0;
@@ -719,7 +719,7 @@ impl<A: Stream, B: Stream> Pair<'_, A, B> {
     /// ([`JoinErrorKind::Closed`]).
     pub fn join(self) -> Result<u64, JoinError<A, B>> {
         let mut state = self.bridge.shared.lock();
-        if !state.accepting {
+        if !state.accepting || self.bridge.wake.is_stopped() {
             return Err(JoinError {
                 kind: JoinErrorKind::Closed,
                 a: self.a,
@@ -802,6 +802,13 @@ impl Bridge {
     /// Joins `a` and `b` immediately using the bridge's default settings.
     pub fn join<A: Stream, B: Stream>(&self, a: A, b: B) -> Result<u64, JoinError<A, B>> {
         self.pair(a, b).join()
+    }
+
+    /// Returns a clonable handle to observe counters, close individual pairs,
+    /// or escalate an in-progress [`drain`](Self::drain) to an immediate stop
+    /// from another thread.
+    pub fn handle(&self) -> Handle {
+        Handle::new(Arc::clone(&self.wake), Arc::clone(&self.counters))
     }
 
     /// Requests immediate closure of active pair `number`, invoking its

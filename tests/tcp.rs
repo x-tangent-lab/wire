@@ -819,3 +819,66 @@ fn close_during_join_handoff_is_never_lost() {
 
     assert_eq!(serving.drain(Some(PATIENCE)).active, 0);
 }
+
+/// `Handle` inspects counters, closes individual connections, and escalates an
+/// in-progress `Serving::drain(None)` to an immediate stop.
+#[test]
+fn handle_closes_connections_and_escalates_active_drain() {
+    use std::os::unix::net::UnixStream;
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let (peer_tx, peer_rx) = mpsc::channel();
+    let (addr, serving) = serve(LOOPBACK, 16, move |connection| {
+        let id = connection.number();
+        if id > 2 {
+            return;
+        }
+        let (dest, peer) = UnixStream::pair().unwrap();
+        let _ = peer_tx.send(peer);
+        let ended_tx = ended_tx.clone();
+        connection
+            .on_end(move |ended| {
+                let _ = ended_tx.send((id, ended.reason));
+            })
+            .join(dest);
+        let _ = ready_tx.send(id);
+    });
+
+    let handle = serving.handle();
+    let _c1 = connect(addr);
+    let _c2 = connect(addr);
+    let _ = (
+        ready_rx.recv_timeout(PATIENCE).unwrap(),
+        ready_rx.recv_timeout(PATIENCE).unwrap(),
+    );
+    let _peers = (
+        peer_rx.recv_timeout(PATIENCE).unwrap(),
+        peer_rx.recv_timeout(PATIENCE).unwrap(),
+    );
+    assert_eq!(handle.stats().active, 2);
+
+    // Start an unbounded drain on another thread.
+    let draining = thread::spawn(move || serving.drain(None));
+    let deadline = Instant::now() + PATIENCE;
+    while TcpStream::connect(addr).is_ok() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Close connection #1 via `Handle` while draining.
+    handle.close(1);
+    assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok((1, EndReason::Closed)));
+    let deadline = Instant::now() + PATIENCE;
+    while handle.stats().active != 1 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(handle.stats().active, 1);
+
+    // Escalate the unbounded drain via `Handle::stop`.
+    let started = Instant::now();
+    handle.stop();
+    let stats = draining.join().unwrap();
+    assert!(started.elapsed() < PATIENCE);
+    assert_eq!(stats.active, 0);
+    assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok((2, EndReason::Stopped)));
+}
