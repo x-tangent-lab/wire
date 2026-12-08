@@ -640,14 +640,20 @@ where
                         pre_join: Arc::clone(&self.pre_join),
                         handed_off: false,
                     };
-                    if self.workers.submit(id, connection) {
-                        self.active += 1;
-                        self.counters.inc_accepted();
-                        self.counters.inc_active();
-                    } else {
-                        // No worker thread could be started; `connection` was
-                        // dropped inside `submit`, closing its socket.
-                        self.pre_join.forget(id);
+                    match self.workers.submit(id, connection) {
+                        Ok(()) => {
+                            self.active += 1;
+                            self.counters.inc_accepted();
+                            self.counters.inc_active();
+                        }
+                        Err(mut connection) => {
+                            // No worker thread could be started; suppress
+                            // `Drop`'s `Command::Closed` since this connection
+                            // never claimed an active slot.
+                            connection.handed_off = true;
+                            self.pre_join.forget(id);
+                            drop(connection);
+                        }
                     }
                 }
                 Err(error) if gone_or_not_yet(&error) => break,

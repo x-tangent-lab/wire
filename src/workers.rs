@@ -60,22 +60,22 @@ where
         }
     }
 
-    /// Submits `(id, item)` to run on a worker. Returns `false` if the pool is
-    /// closing or no thread could be started.
-    pub(crate) fn submit(&self, id: u64, item: T) -> bool {
+    /// Submits `(id, item)` to run on a worker. Returns `Err(item)` without
+    /// dropping it if the pool is closing or no thread could be started.
+    pub(crate) fn submit(&self, id: u64, item: T) -> Result<(), T> {
         let mut state = self.shared.lock();
         if state.closed {
-            return false;
+            return Err(item);
         }
         if state.queue.len() < state.idle {
             state.queue.push_back((id, item));
             self.shared.ready.notify_one();
-            return true;
+            return Ok(());
         }
         state.alive += 1;
         drop(state);
         let shared = Arc::clone(&self.shared);
-        let spawned = thread::Builder::new().spawn(move || worker_loop(shared, id, item));
+        let spawned = thread::Builder::new().spawn(move || worker_loop(shared));
         if let Err(err) = spawned {
             let mut state = self.shared.lock();
             state.alive -= 1;
@@ -84,9 +84,15 @@ where
             }
             drop(state);
             emit_event(self.shared.on_event.as_ref(), Event::WorkerSpawnFailed(err));
-            return false;
+            return Err(item);
         }
-        true
+        let mut state = self.shared.lock();
+        if state.closed {
+            return Err(item);
+        }
+        state.queue.push_back((id, item));
+        self.shared.ready.notify_one();
+        Ok(())
     }
 
     /// Stops accepting work and waits for every running worker to exit.
@@ -144,12 +150,11 @@ where
     }
 }
 
-fn worker_loop<T, F>(shared: Arc<Shared<T, F>>, first_id: u64, first: T)
+fn worker_loop<T, F>(shared: Arc<Shared<T, F>>)
 where
     F: Fn(T),
 {
     let _guard = Guard(Arc::clone(&shared));
-    run_one(&shared, first_id, first);
     loop {
         let next = {
             let mut state = shared.lock();

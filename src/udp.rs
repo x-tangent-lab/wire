@@ -511,13 +511,19 @@ where
                         state: State::Pending(vec![first]),
                     },
                 );
-                if self.workers.submit(id, connection) {
-                    self.counters.inc_accepted();
-                    self.counters.inc_active();
-                } else {
-                    // No worker thread could be started, so the datagram is lost.
-                    self.by_ends.remove(&ends);
-                    self.sessions.remove(&id);
+                match self.workers.submit(id, connection) {
+                    Ok(()) => {
+                        self.counters.inc_accepted();
+                        self.counters.inc_active();
+                    }
+                    Err(mut connection) => {
+                        // No worker thread could be started, so the datagram is
+                        // lost without pushing a spurious `Command::Closed`.
+                        connection.handed_off = true;
+                        self.by_ends.remove(&ends);
+                        self.sessions.remove(&id);
+                        drop(connection);
+                    }
                 }
             }
             for id in hit_limit.drain(..) {
