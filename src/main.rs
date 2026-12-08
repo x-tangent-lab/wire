@@ -7,7 +7,7 @@
 mod control;
 mod output;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -26,15 +26,15 @@ use std::process::ExitCode;
 use std::ptr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use clic::{Clic, Format, LogLevel, Outcome, ParseOptions, Verbosity, Written};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::Errno;
 use wire::vsock::{self, VsockListener, VsockStream};
-use wire::{Config, Connection, Keepalive, Serving, Stats, Stream, tcp, udp, unix};
+use wire::{Config, Connection, Handle, Keepalive, Serving, Stats, Stream, tcp, udp, unix};
 
 use crate::control::ControlServer;
 use crate::output::Output;
@@ -314,7 +314,7 @@ fn main() -> ExitCode {
 
     // Stop forwards, drop the control server, and flush queued stdout lines.
     drop(control_server);
-    manager.stop_all(drain);
+    manager.stop_all(&signals, drain);
     output.finish();
     ExitCode::SUCCESS
 }
@@ -342,7 +342,7 @@ fn startup(
         None => None,
     };
     let output = Output::new(quiet, json)?;
-    let mut manager = Manager::new(output.clone(), control.is_some());
+    let mut manager = Manager::new(output.clone(), control.is_some())?;
     for (name, item) in taken {
         let active = item.serve(output.clone(), false)?;
         manager.forwards.insert(name, active);
@@ -362,8 +362,9 @@ fn run_event_loop(
     let mut ctl_revents: Vec<PollFlags> = Vec::new();
     loop {
         let extra = control.as_ref().map_or(0, |c| 1 + c.client_count());
-        let mut watch = Vec::with_capacity(1 + extra);
+        let mut watch = Vec::with_capacity(2 + extra);
         watch.push(PollFd::new(signals, PollFlags::IN));
+        watch.push(PollFd::new(manager.drain_wake(), PollFlags::IN));
         if let Some(ctl) = control.as_deref() {
             ctl.push_poll_fds(&mut watch);
         }
@@ -373,10 +374,17 @@ fn run_event_loop(
             Err(_) => return,
         }
         let sig_ready = !watch[0].revents().is_empty();
+        let drain_ready = !watch[1].revents().is_empty();
         ctl_revents.clear();
-        ctl_revents.extend(watch[1..].iter().map(PollFd::revents));
+        ctl_revents.extend(watch[2..].iter().map(PollFd::revents));
         drop(watch);
 
+        if drain_ready {
+            let replies = manager.reap_drains();
+            if let Some(ctl) = control.as_deref_mut() {
+                ctl.deliver_replies(replies, manager);
+            }
+        }
         if sig_ready {
             match read_signal(signals) {
                 Some(sig) if sig == libc::SIGHUP as u32 => {
@@ -396,20 +404,52 @@ fn run_event_loop(
     }
 }
 
-/// Manages all currently running forwards on the main thread.
+/// Outcome of a control-socket `drop` request.
+pub(crate) enum DropOutcome {
+    /// Already completed synchronously (fallback when no thread could spawn).
+    Done,
+    /// Draining on a background thread; reply will be delivered on completion.
+    Deferred,
+}
+
+struct DrainingJob {
+    handles: Vec<Handle>,
+    join: thread::JoinHandle<()>,
+}
+
+struct CompletedDrain {
+    id: u64,
+    reply: Option<(u64, String)>,
+}
+
+/// Manages all currently running forwards and background drains on the main
+/// thread.
 pub(crate) struct Manager {
     forwards: BTreeMap<String, ActiveForward>,
+    draining: HashMap<u64, DrainingJob>,
+    next_drain_id: u64,
+    drain_wake: Arc<OwnedFd>,
+    completed: Arc<Mutex<Vec<CompletedDrain>>>,
     output: Output,
     has_control: bool,
 }
 
 impl Manager {
-    fn new(output: Output, has_control: bool) -> Manager {
-        Manager {
+    fn new(output: Output, has_control: bool) -> io::Result<Manager> {
+        let drain_wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+        Ok(Manager {
             forwards: BTreeMap::new(),
+            draining: HashMap::new(),
+            next_drain_id: 0,
+            drain_wake: Arc::new(drain_wake),
+            completed: Arc::new(Mutex::new(Vec::new())),
             output,
             has_control,
-        }
+        })
+    }
+
+    fn drain_wake(&self) -> &OwnedFd {
+        &self.drain_wake
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -427,17 +467,109 @@ impl Manager {
         Ok(place)
     }
 
-    /// Stops (or drains) one forward by name and removes it.
+    /// Removes one forward by name and stops/drains it off the main loop.
     pub(crate) fn drop_forward(
         &mut self,
         name: &str,
         drain: Option<Duration>,
-    ) -> Result<(), String> {
+        client_id: u64,
+    ) -> Result<DropOutcome, String> {
         let Some(active) = self.forwards.remove(name) else {
             return Err(format!("unknown forward `{name}`"));
         };
-        active.stop(drain);
-        Ok(())
+        let reply = (client_id, format!("ok {name}\n"));
+        if self.spawn_drain(vec![active], drain, Some(reply)) {
+            Ok(DropOutcome::Deferred)
+        } else {
+            Ok(DropOutcome::Done)
+        }
+    }
+
+    /// Spawns a background drain for `active`, returning `true` if deferred
+    /// onto a background thread or `false` if executed synchronously on thread
+    /// spawn failure.
+    fn spawn_drain(
+        &mut self,
+        active: Vec<ActiveForward>,
+        drain: Option<Duration>,
+        reply: Option<(u64, String)>,
+    ) -> bool {
+        if active.is_empty() {
+            return false;
+        }
+        let handles: Vec<Handle> = active
+            .iter()
+            .flat_map(|item| item.servings.iter().map(Serving::handle))
+            .collect();
+        self.next_drain_id += 1;
+        let id = self.next_drain_id;
+        let wake = Arc::clone(&self.drain_wake);
+        let completed = Arc::clone(&self.completed);
+        let spawned = thread::Builder::new().spawn(move || {
+            stop_forwards(active, drain);
+            completed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(CompletedDrain { id, reply });
+            notify_eventfd(&wake);
+        });
+        match spawned {
+            Ok(join) => {
+                self.draining.insert(id, DrainingJob { handles, join });
+                true
+            }
+            Err(_) => {
+                // Thread spawn failed: escalate handles immediately and stop inline
+                // (active was dropped with the failed closure, closing its sockets).
+                for handle in &handles {
+                    handle.stop();
+                }
+                false
+            }
+        }
+    }
+
+    /// Reaps all completed background drains and returns pending control replies.
+    fn reap_drains(&mut self) -> Vec<(u64, String)> {
+        drain_eventfd(&self.drain_wake);
+        let done: Vec<CompletedDrain> = {
+            let mut guard = self
+                .completed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        let mut replies = Vec::new();
+        for item in done {
+            if let Some(job) = self.draining.remove(&item.id) {
+                let _ = job.join.join();
+            }
+            if let Some(reply) = item.reply {
+                replies.push(reply);
+            }
+        }
+        replies
+    }
+
+    /// Escalates every in-flight background drain to an immediate stop.
+    fn escalate_drains(&self) {
+        for job in self.draining.values() {
+            for handle in &job.handles {
+                handle.stop();
+            }
+        }
+    }
+
+    /// Waits for all remaining background drain threads to finish cleanly.
+    fn join_all_drains(&mut self) {
+        for (_, job) in self.draining.drain() {
+            let _ = job.join.join();
+        }
+        drain_eventfd(&self.drain_wake);
+        self.completed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Returns `(name, listening_place, destination)` for all active forwards.
@@ -649,18 +781,35 @@ impl Manager {
             }
         }
 
-        // Install upfront-started forwards and stop/drain all vacated ones concurrently.
-        let mut to_stop: Vec<ActiveForward> = Vec::new();
+        // Install upfront-started forwards. Forwards whose addresses are not
+        // reused by `to_bind_after_stop` drain in the background so `SIGHUP`
+        // does not stall the main loop; forwards whose endpoints must be freed
+        // before rebinding stop inline first.
+        let mut bg_stop: Vec<ActiveForward> = Vec::new();
+        let mut blocking_stop: Vec<ActiveForward> = Vec::new();
+        let reuse_needed = |spec: &ListenerSpec| {
+            to_bind_after_stop
+                .iter()
+                .any(|(_, _, next)| spec.conflicts_with(&next.listener_spec))
+        };
         for name in removed_names {
             if let Some(active) = self.forwards.remove(&name) {
-                to_stop.push(active);
+                if reuse_needed(&active.listener_spec) {
+                    blocking_stop.push(active);
+                } else {
+                    bg_stop.push(active);
+                }
             }
         }
         for (old_name, new_name, active) in started_upfront {
             if let Some(old_name) = old_name
                 && let Some(old) = self.forwards.remove(&old_name)
             {
-                to_stop.push(old);
+                if reuse_needed(&old.listener_spec) {
+                    blocking_stop.push(old);
+                } else {
+                    bg_stop.push(old);
+                }
             }
             self.forwards.insert(new_name, active);
         }
@@ -668,10 +817,17 @@ impl Manager {
             if let Some(old_name) = old_name
                 && let Some(old) = self.forwards.remove(old_name)
             {
-                to_stop.push(old);
+                blocking_stop.push(old);
             }
         }
-        stop_forwards(to_stop, drain);
+        if !bg_stop.is_empty() {
+            if drain.is_some() {
+                self.spawn_drain(bg_stop, drain, None);
+            } else {
+                stop_forwards(bg_stop, None);
+            }
+        }
+        stop_forwards(blocking_stop, drain);
 
         // Bind forwards targeting endpoints just vacated above.
         for (_, new_name, spec) in to_bind_after_stop {
@@ -695,9 +851,96 @@ impl Manager {
         Ok(())
     }
 
-    fn stop_all(mut self, drain: Option<Duration>) {
-        let active: Vec<ActiveForward> = std::mem::take(&mut self.forwards).into_values().collect();
-        stop_forwards(active, drain);
+    fn stop_all(mut self, signals: &OwnedFd, drain: Option<Duration>) {
+        let remaining: Vec<ActiveForward> =
+            std::mem::take(&mut self.forwards).into_values().collect();
+        match drain {
+            None => {
+                self.escalate_drains();
+                drop(remaining);
+                self.join_all_drains();
+            }
+            Some(limit) => {
+                if !remaining.is_empty() {
+                    self.spawn_drain(remaining, Some(limit), None);
+                }
+                let deadline = Instant::now().checked_add(limit);
+                let mut escalated = false;
+                while !self.draining.is_empty() {
+                    let timeout = if escalated {
+                        None
+                    } else {
+                        match deadline {
+                            Some(d) => match d.checked_duration_since(Instant::now()) {
+                                Some(left) => Some(poll_timespec(left)),
+                                None => {
+                                    self.escalate_drains();
+                                    escalated = true;
+                                    None
+                                }
+                            },
+                            None => None,
+                        }
+                    };
+                    let mut watch = [
+                        PollFd::new(signals, PollFlags::IN),
+                        PollFd::new(&*self.drain_wake, PollFlags::IN),
+                    ];
+                    match poll(&mut watch, timeout.as_ref()) {
+                        Ok(_) => {}
+                        Err(Errno::INTR) => continue,
+                        Err(_) => {
+                            self.escalate_drains();
+                            break;
+                        }
+                    }
+                    let sig_ready = !watch[0].revents().is_empty();
+                    let wake_ready = !watch[1].revents().is_empty();
+                    if sig_ready
+                        && let Some(sig) = read_signal(signals)
+                        && sig != libc::SIGHUP as u32
+                        && !escalated
+                    {
+                        self.escalate_drains();
+                        escalated = true;
+                    }
+                    if wake_ready {
+                        let _ = self.reap_drains();
+                    }
+                }
+                self.join_all_drains();
+            }
+        }
+    }
+}
+
+fn notify_eventfd(fd: &OwnedFd) {
+    let one = 1u64.to_ne_bytes();
+    loop {
+        match rustix::io::write(fd, &one) {
+            Ok(_) | Err(Errno::AGAIN) => return,
+            Err(Errno::INTR) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+fn drain_eventfd(fd: &OwnedFd) {
+    let mut buf = [0u8; 8];
+    loop {
+        match rustix::io::read(fd, &mut buf) {
+            Ok(_) | Err(Errno::AGAIN) => return,
+            Err(Errno::INTR) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+fn poll_timespec(duration: Duration) -> Timespec {
+    let clamped = duration.min(Duration::from_millis(i32::MAX as u64));
+    Timespec {
+        tv_sec: i64::try_from(clamped.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: clamped.subsec_nanos().into(),
     }
 }
 
@@ -756,10 +999,6 @@ impl ActiveForward {
             total.received += s.received;
         }
         total
-    }
-
-    fn stop(self, drain: Option<Duration>) {
-        stop_forwards(vec![self], drain);
     }
 }
 
