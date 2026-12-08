@@ -281,16 +281,11 @@ impl<C: Stream> Connection<C> {
             return;
         };
         let destination: Box<dyn Carried> = Box::new(destination);
-        let aborted = self.pre_join.take_or_stop(self.number, &*destination);
-        if aborted.is_some() {
-            client.end(Shutdown::Both);
-        }
         self.inbox.push(Command::Join {
             id: self.number,
             client,
             destination,
             opts: std::mem::take(&mut self.opts),
-            aborted,
         });
     }
 }
@@ -367,7 +362,6 @@ enum Command<C: Stream> {
         client: Arc<C>,
         destination: Box<dyn Carried>,
         opts: JoinOptions,
-        aborted: Option<EndReason>,
     },
     Closed,
 }
@@ -439,19 +433,17 @@ impl PreJoin {
         }
     }
 
-    /// Removes `id` from pre-join tracking. If stopping already started or
-    /// `id` was explicitly closed via [`Serving::close`], shuts down
-    /// `destination` immediately and returns the corresponding [`EndReason`].
-    fn take_or_stop(&self, id: u64, destination: &dyn Carried) -> Option<EndReason> {
+    /// Removes `id` from pre-join tracking on the `epoll` loop thread. Returns
+    /// the corresponding [`EndReason`] if `id` was explicitly closed via
+    /// [`Serving::close`] or stopping has already begun.
+    fn take_or_stop(&self, id: u64) -> Option<EndReason> {
         let mut state = self.lock();
         state.sockets.remove(&id);
         let was_aborted = state.aborted.remove(&id);
-        if state.ended {
-            destination.end(Shutdown::Both);
-            Some(EndReason::Stopped)
-        } else if was_aborted {
-            destination.end(Shutdown::Both);
+        if was_aborted {
             Some(EndReason::Closed)
+        } else if state.ended {
+            Some(EndReason::Stopped)
         } else {
             None
         }
@@ -465,7 +457,6 @@ impl PreJoin {
             socket.end(Shutdown::Both);
         }
         state.sockets.clear();
-        state.aborted.clear();
     }
 
     fn lock(&self) -> MutexGuard<'_, PreJoinState> {
@@ -695,9 +686,8 @@ where
                     client,
                     destination,
                     opts,
-                    aborted,
                 } => {
-                    if let Some(reason) = aborted {
+                    if let Some(reason) = self.pre_join.take_or_stop(id) {
                         self.counters.inc_joined();
                         client.end(Shutdown::Both);
                         destination.end(Shutdown::Both);
@@ -734,12 +724,12 @@ where
             match command {
                 Command::Closed => self.release(1),
                 Command::Join {
+                    id,
                     client,
                     destination,
                     opts,
-                    aborted,
-                    ..
                 } => {
+                    let reason = self.pre_join.take_or_stop(id).unwrap_or(EndReason::Stopped);
                     client.end(Shutdown::Both);
                     destination.end(Shutdown::Both);
                     self.release(1);
@@ -749,7 +739,7 @@ where
                             sent: 0,
                             received: 0,
                             duration: Duration::ZERO,
-                            reason: aborted.unwrap_or(EndReason::Stopped),
+                            reason,
                         },
                     );
                 }
