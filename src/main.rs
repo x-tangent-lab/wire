@@ -59,7 +59,7 @@ use crate::output::Output;
     remap("forwards.default.mode" => "mode"),
     remap("forwards.*" => "f.*"),
 )]
-struct Serve {
+pub(crate) struct Serve {
     #[clic(flatten)]
     verbosity: Verbosity,
     /// Output format for lifecycle events (`text` or `json`).
@@ -72,13 +72,8 @@ struct Serve {
     control: Option<clic::Path>,
     /// Named forwards, each mapping a listening place to a destination.
     #[clic(default)]
-    forwards: BTreeMap<String, Forward>,
+    pub(crate) forwards: BTreeMap<String, Forward>,
 }
-
-/// Defaults shared between `clic` configuration and `--control` `add`.
-pub(crate) const DEFAULT_PROTOCOL: Protocol = Protocol::Tcp;
-pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 1024;
-pub(crate) const DEFAULT_WORKERS: usize = 1;
 
 /// One address to listen on, and where its connections are carried to.
 #[derive(Clic)]
@@ -88,13 +83,13 @@ pub(crate) struct Forward {
     /// Destination host:port, Unix socket path (`/` or `.`), or `vsock://<cid>:<port>`.
     pub(crate) to: Written,
     /// Protocol for an IP listening address (`tcp` or `udp`).
-    #[clic(default = DEFAULT_PROTOCOL)]
+    #[clic(default = Protocol::Tcp)]
     pub(crate) protocol: Protocol,
     /// Maximum number of connections carried at the same time.
-    #[clic(default = DEFAULT_MAX_CONNECTIONS)]
+    #[clic(default = 1024)]
     pub(crate) max_connections: usize,
     /// Independent `SO_REUSEPORT` serving loops for a TCP or UDP listener.
-    #[clic(default = DEFAULT_WORKERS, min = 1)]
+    #[clic(default = 1, min = 1)]
     pub(crate) workers: usize,
     /// For TCP/vsock, how long the destination may take to accept (default `10s`).
     pub(crate) connect_limit: Option<Span>,
