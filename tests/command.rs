@@ -1482,3 +1482,119 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
     stop_backend.store(true, Ordering::Relaxed);
     backend_thread.join().unwrap();
 }
+
+/// Reloading a forward onto an occupied address leaves the existing forward
+/// untouched; renaming a forward on the same address carries over the listener
+/// with zero downtime (and rebinds cleanly when listener settings also change);
+/// moving a forward off a port while another takes that port succeeds.
+#[test]
+fn sighup_preserves_forward_on_occupied_move_and_allows_renames() {
+    use std::io::{BufRead, BufReader};
+
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-reload-edge");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let cfg_path = folder.join("forward.toml");
+    let ctl_path = folder.join("wire.ctl");
+
+    let backend_a = tagged_server("A");
+    let backend_b = tagged_server("B");
+    let addr_one = free_addr();
+    let addr_two = free_addr();
+    // Hold an occupied port that a bad reload will try to move onto.
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    fs::write(
+        &cfg_path,
+        format!("[forwards.old]\nlisten = \"{addr_one}\"\nto = \"{backend_a}\"\n"),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward =
+        trial::start(cmd.arg("-c").arg(&cfg_path).arg("--control").arg(&ctl_path)).unwrap();
+    assert_eq!(forward.line(), Some(format!("listening on {addr_one}")));
+    wait_for_path(&ctl_path);
+
+    let ctl = UnixStream::connect(&ctl_path).unwrap();
+    let mut reader = BufReader::new(ctl.try_clone().unwrap());
+    let mut writer = ctl;
+
+    // 1. Move `old` onto `occupied_addr`: reload fails, `old` stays alive on `addr_one`.
+    fs::write(
+        &cfg_path,
+        format!("[forwards.old]\nlisten = \"{occupied_addr}\"\nto = \"{backend_a}\"\n"),
+    )
+    .unwrap();
+    forward.reload();
+    thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(ping(&addr_one.to_string()), "A:ping");
+    let _ = forward.line(); // joined
+    let _ = forward.line(); // ended
+    assert_eq!(ask_control(&mut reader, &mut writer, "list"), "ok 1\n");
+    let mut row = String::new();
+    reader.read_line(&mut row).unwrap();
+    assert_eq!(row, format!("old {addr_one} -> {backend_a}\n"));
+
+    // 2. Rename `old` -> `renamed` on the same address while also hot-swapping target.
+    fs::write(
+        &cfg_path,
+        format!("[forwards.renamed]\nlisten = \"{addr_one}\"\nto = \"{backend_b}\"\n"),
+    )
+    .unwrap();
+    forward.reload();
+    assert_eq!(forward.line(), Some("reloaded".to_owned()));
+    assert_eq!(ping(&addr_one.to_string()), "B:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+    assert_eq!(ask_control(&mut reader, &mut writer, "list"), "ok 1\n");
+    row.clear();
+    reader.read_line(&mut row).unwrap();
+    assert_eq!(row, format!("renamed {addr_one} -> {backend_b}\n"));
+
+    // 3. Rename `renamed` -> `multi` on the same address while also changing `workers = 2`.
+    fs::write(
+        &cfg_path,
+        format!("[forwards.multi]\nlisten = \"{addr_one}\"\nto = \"{backend_a}\"\nworkers = 2\n"),
+    )
+    .unwrap();
+    forward.reload();
+    assert_eq!(forward.line(), Some(format!("listening on {addr_one}")));
+    assert_eq!(forward.line(), Some("reloaded".to_owned()));
+    assert_eq!(ping(&addr_one.to_string()), "A:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+
+    // 4. Move `multi` from `addr_one` to `addr_two` while adding `takeover` on `addr_one`.
+    fs::write(
+        &cfg_path,
+        format!(
+            "[forwards.multi]\nlisten = \"{addr_two}\"\nto = \"{backend_a}\"\n\n\
+             [forwards.takeover]\nlisten = \"{addr_one}\"\nto = \"{backend_b}\"\n"
+        ),
+    )
+    .unwrap();
+    forward.reload();
+    let l1 = forward.line().unwrap();
+    let l2 = forward.line().unwrap();
+    assert!(
+        (l1 == format!("listening on {addr_two}") && l2 == format!("listening on {addr_one}"))
+            || (l1 == format!("listening on {addr_one}")
+                && l2 == format!("listening on {addr_two}")),
+        "unexpected listening lines: {l1:?}, {l2:?}"
+    );
+    assert_eq!(forward.line(), Some("reloaded".to_owned()));
+    assert_eq!(ping(&addr_two.to_string()), "A:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+    assert_eq!(ping(&addr_one.to_string()), "B:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+
+    drop((reader, writer, occupied));
+    forward.terminate();
+    let (status, stderr) = forward.ended().expect("exits cleanly");
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stderr.contains("reload failed"), "{stderr}");
+}
