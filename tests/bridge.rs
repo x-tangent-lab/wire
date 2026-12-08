@@ -247,3 +247,44 @@ fn close_immediately_after_join_is_never_lost() {
     churn.join().unwrap();
     assert_eq!(bridge.drain(Some(PATIENCE)).active, 0);
 }
+
+/// `Handle` observes live stats, escalates an unbounded `Bridge::drain(None)`,
+/// and causes subsequent `Bridge::join` calls after `Handle::stop` to fail
+/// with `JoinErrorKind::Closed`.
+#[test]
+fn handle_escalates_bridge_drain_and_closes_admission() {
+    // 1. Escalate an unbounded drain on a held pair.
+    let bridge = Bridge::new(Config::new().max_connections(8)).unwrap();
+    let handle = bridge.handle();
+    let (a_peer, a) = UnixStream::pair().unwrap();
+    let (b, b_peer) = UnixStream::pair().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    bridge
+        .pair(a, b)
+        .on_end(move |ended| {
+            let _ = done_tx.send(ended.reason);
+        })
+        .join()
+        .unwrap();
+    assert_eq!(handle.stats().active, 1);
+
+    let draining = thread::spawn(move || bridge.drain(None));
+    thread::sleep(Duration::from_millis(30));
+    let started = Instant::now();
+    handle.stop();
+    let stats = draining.join().unwrap();
+    assert!(started.elapsed() < PATIENCE);
+    assert_eq!(stats.active, 0);
+    assert_eq!(done_rx.recv_timeout(PATIENCE), Ok(EndReason::Stopped));
+    drop((a_peer, b_peer));
+
+    // 2. Stopping a live bridge via `Handle` immediately rejects new pairs.
+    let bridge2 = Bridge::new(Config::new().max_connections(8)).unwrap();
+    let handle2 = bridge2.handle();
+    handle2.stop();
+    let (c1, c2) = UnixStream::pair().unwrap();
+    let err = bridge2
+        .join(c1, c2)
+        .expect_err("stopped bridge rejects join");
+    assert_eq!(err.kind(), JoinErrorKind::Closed);
+}
