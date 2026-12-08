@@ -46,7 +46,10 @@ fn bind_loopback_vsock() -> Option<VsockListener> {
                 Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENODEV | libc::EOPNOTSUPP)
             ) =>
         {
-            // Skip gracefully on kernels without vsock loopback loaded.
+            if std::env::var_os("CI").is_some() {
+                panic!("vsock_loopback is required in CI: {err}");
+            }
+            // Skip gracefully on local kernels without vsock_loopback loaded.
             None
         }
         Err(err) => panic!("unexpected vsock bind error: {err}"),
