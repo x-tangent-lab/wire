@@ -40,7 +40,11 @@ jobs:
         run: cargo fmt --check
 
       - name: Check the lints, and refuse every warning
-        run: cargo clippy --locked --all-targets -- --deny warnings
+        run: |
+          cargo clippy --locked --all-targets -- --deny warnings
+          cargo clippy --locked --all-features --all-targets -- --deny warnings
 
       - name: Run the tests, with the examples in code of the README
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --locked --all-features

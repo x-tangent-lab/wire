@@ -32,15 +32,31 @@ use std::time::{Duration, Instant};
 use clic::{Clic, Format, LogLevel, Outcome, ParseOptions, Verbosity, Written};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
-use wire::tcp::Keepalive;
 use wire::vsock::{self, VsockListener, VsockStream};
-use wire::{Connection, Serving, Stats, Stream, tcp, udp, unix};
+use wire::{Config, Connection, Keepalive, Serving, Stats, Stream, tcp, udp, unix};
 
 use crate::control::ControlServer;
 
 /// Serve sockets and forward each connection to another address.
 #[derive(Clic)]
-#[clic(name = "wire", version, overrides = "both")]
+#[clic(
+    name = "wire",
+    version,
+    overrides = "both",
+    remap("forwards.default.listen" => "listen", short = 'l'),
+    remap("forwards.default.to" => "to", short = 't'),
+    remap("forwards.default.protocol" => "protocol", short = 'p'),
+    remap("forwards.default.workers" => "workers", short = 'w'),
+    remap("forwards.default.max_connections" => "max-connections"),
+    remap("forwards.default.connect_limit" => "connect-limit"),
+    remap("forwards.default.idle" => "idle"),
+    remap("forwards.default.max_duration" => "max-duration"),
+    remap("forwards.default.max_bytes" => "max-bytes"),
+    remap("forwards.default.keepalive" => "keepalive"),
+    remap("forwards.default.source" => "source"),
+    remap("forwards.default.mode" => "mode"),
+    remap("forwards.*" => "f.*"),
+)]
 struct Serve {
     #[clic(flatten)]
     verbosity: Verbosity,
@@ -48,6 +64,7 @@ struct Serve {
     #[clic(default = Format::Text)]
     format: Format,
     /// Gracefully drain active connections for up to this duration on SIGINT/SIGTERM.
+    #[clic(short = 'd')]
     drain: Option<Span>,
     /// Optional Unix control socket (`0o600`) for dynamic add/drop/list/stats commands.
     control: Option<clic::Path>,
@@ -281,10 +298,6 @@ impl Output {
 
 /// The limit on connecting of a forward that names none.
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
-
-/// The quiet time of a forward of UDP that names none: the shortest that a
-/// connection of UDP should be kept for, by RFC 4787.
-const IDLE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -966,7 +979,11 @@ impl Taken {
                         let snapshot = route.read().unwrap_or_else(PoisonError::into_inner).clone();
                         carry(connection, number, &from, &snapshot, output);
                     };
-                    servings.push(tcp::serve(listener, cap, checked.listener_spec.idle, each)?);
+                    servings.push(tcp::serve(
+                        listener,
+                        serve_config(cap, checked.listener_spec.idle),
+                        each,
+                    )?);
                 }
                 Ok(ActiveForward {
                     place: from,
@@ -993,8 +1010,10 @@ impl Taken {
                 };
                 let serving = unix::serve(
                     listener,
-                    checked.listener_spec.max_connections,
-                    checked.listener_spec.idle,
+                    serve_config(
+                        checked.listener_spec.max_connections,
+                        checked.listener_spec.idle,
+                    ),
                     each,
                 )?;
                 Ok(ActiveForward {
@@ -1022,8 +1041,10 @@ impl Taken {
                 };
                 let serving = vsock::serve(
                     listener,
-                    checked.listener_spec.max_connections,
-                    checked.listener_spec.idle,
+                    serve_config(
+                        checked.listener_spec.max_connections,
+                        checked.listener_spec.idle,
+                    ),
                     each,
                 )?;
                 Ok(ActiveForward {
@@ -1038,7 +1059,6 @@ impl Taken {
             Taken::Udp(sockets, checked) => {
                 let from: Arc<str> = format!("{}/udp", sockets[0].local_addr()?).into();
                 output.listening(&from);
-                let idle = checked.listener_spec.idle.unwrap_or(IDLE);
                 let route = Arc::new(RwLock::new(checked.route));
                 let total_workers = sockets.len();
                 let seq = Arc::new(AtomicU64::new(0));
@@ -1069,15 +1089,19 @@ impl Taken {
                                 }
                                 let place = Arc::clone(&from);
                                 connection
-                                    .on_end(move |sent, received| {
-                                        output.ended(&place, number, sent, received);
+                                    .on_end(move |ended| {
+                                        output.ended(&place, number, ended.sent, ended.received);
                                     })
                                     .join(reached);
                             }
                             Err(error) => output.unreachable(&from, number, &error),
                         }
                     };
-                    servings.push(udp::serve(socket, cap, idle, each)?);
+                    servings.push(udp::serve(
+                        socket,
+                        serve_config(cap, checked.listener_spec.idle),
+                        each,
+                    )?);
                 }
                 Ok(ActiveForward {
                     place: from,
@@ -1090,6 +1114,14 @@ impl Taken {
             }
         }
     }
+}
+
+fn serve_config(max_connections: usize, idle: Option<Duration>) -> Config {
+    let mut config = Config::new().max_connections(max_connections);
+    if let Some(idle) = idle {
+        config = config.idle(idle);
+    }
+    config
 }
 
 fn bind_tcp_workers(addr: SocketAddr, workers: usize) -> io::Result<Vec<TcpListener>> {
@@ -1201,8 +1233,8 @@ fn join_stream<C: Stream, D: Stream>(
     }
     let place = Arc::clone(from);
     connection
-        .on_end(move |sent, received| {
-            output.ended(&place, number, sent, received);
+        .on_end(move |ended| {
+            output.ended(&place, number, ended.sent, ended.received);
         })
         .join(reached);
 }

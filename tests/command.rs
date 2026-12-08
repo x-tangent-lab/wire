@@ -136,7 +136,7 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
 
 /// JSON config files, bare `key=value` overrides, `--unset`, built-in
 /// `--help`/`--print-config` meta-flags, and exit code 2 on CLI usage errors
-/// all work via `clic` 1.1.
+/// all work via `clic` 1.2.
 #[test]
 fn supports_json_config_unset_bare_overrides_and_meta_flags() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -1175,4 +1175,130 @@ fn control_socket_survives_adversarial_clients_and_churn() {
 
     stop_udp.store(true, Ordering::Relaxed);
     udp_thread.join().unwrap();
+}
+
+/// Shortened CLI arguments (`-l`/`-t`/`-p`/`-w`/`-d`/`--idle`/`--mode` for
+/// the default forward and `--f.<name>.*` / `f.<name>.*` for named forwards)
+/// work end-to-end via `clic` 1.2 remapping.
+#[test]
+fn shortened_cli_flags_and_f_prefix_work_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let backend_a = tagged_server("A");
+    let backend_b = tagged_server("B");
+
+    // 1. Single TCP forward with `-l`, `-t`, `-d`.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(cmd.args([
+        "-l",
+        "127.0.0.1:0",
+        "-t",
+        &backend_a.to_string(),
+        "-d",
+        "1s",
+    ]))
+    .unwrap();
+    let listening = forward.line().expect("listening");
+    let addr = listening.strip_prefix("listening on ").unwrap().to_owned();
+    assert_eq!(ping(&addr), "A:ping");
+    let _ = forward.line();
+    let _ = forward.line();
+    forward.terminate();
+    let (status, stderr) = forward.ended().expect("exits cleanly");
+    assert_eq!(status, Some(0), "{stderr}");
+
+    // 2. Single UDP forward with `-l`, `-t`, `-p udp`, `-w 2`, `--idle 2s`.
+    let udp_backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_to = udp_backend.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        while let Ok((n, from)) = udp_backend.recv_from(&mut buf) {
+            let _ = udp_backend.send_to(&buf[..n].to_ascii_uppercase(), from);
+        }
+    });
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(cmd.args([
+        "-l",
+        "127.0.0.1:0",
+        "-t",
+        &udp_to.to_string(),
+        "-p",
+        "udp",
+        "-w",
+        "2",
+        "--idle",
+        "2s",
+    ]))
+    .unwrap();
+    let listening = forward.line().expect("listening");
+    let udp_addr = listening
+        .strip_prefix("listening on ")
+        .unwrap()
+        .strip_suffix("/udp")
+        .unwrap()
+        .to_owned();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.connect(&udp_addr).unwrap();
+    sender
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    sender.send(b"short").unwrap();
+    let mut reply = [0u8; 16];
+    let n = sender.recv(&mut reply).unwrap();
+    assert_eq!(&reply[..n], b"SHORT");
+    forward.terminate();
+    assert_eq!(forward.ended().unwrap().0, Some(0));
+
+    // 3. Config override using `--f.<name>.to=...` plus a Unix forward via `-l`/`--mode`.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-short-flags");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let cfg_path = folder.join("forward.toml");
+    let sock_path = folder.join("short.sock");
+    fs::write(
+        &cfg_path,
+        format!("[forwards.web]\nlisten = \"127.0.0.1:0\"\nto = \"{backend_a}\"\n"),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(cmd.args([
+        "-c",
+        cfg_path.to_str().unwrap(),
+        &format!("--f.web.to={backend_b}"),
+        "-l",
+        sock_path.to_str().unwrap(),
+        "-t",
+        &backend_a.to_string(),
+        "--mode",
+        "0600",
+    ]))
+    .unwrap();
+    // Alphabetical order: `default` (Unix) then `web` (TCP).
+    assert_eq!(
+        forward.line(),
+        Some(format!("listening on {}", sock_path.display()))
+    );
+    let web_line = forward.line().expect("web listening");
+    let web_addr = web_line.strip_prefix("listening on ").unwrap().to_owned();
+
+    assert_eq!(
+        fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(ping(&web_addr), "B:ping");
+    let mut unix_client = UnixStream::connect(&sock_path).unwrap();
+    unix_client.write_all(b"ping").unwrap();
+    unix_client.shutdown(Shutdown::Write).unwrap();
+    let mut got = String::new();
+    unix_client.read_to_string(&mut got).unwrap();
+    assert_eq!(got, "A:ping");
+
+    forward.terminate();
+    assert_eq!(forward.ended().unwrap().0, Some(0));
+    assert!(!sock_path.exists());
 }
