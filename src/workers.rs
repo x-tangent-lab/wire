@@ -8,27 +8,31 @@
 //! traffic quiets.
 
 use std::collections::VecDeque;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::{Event, EventHook, emit_event};
+
 /// How long an idle worker waits for more work before exiting.
 const KEEPALIVE: Duration = Duration::from_secs(5);
 
-/// A pool that runs one function `F` for each submitted item `T`.
+/// A pool that runs one function `F` for each submitted `(connection_id, item)`.
 pub(crate) struct Workers<T, F> {
     shared: Arc<Shared<T, F>>,
 }
 
 struct Shared<T, F> {
     each: F,
+    on_event: Option<EventHook>,
     state: Mutex<State<T>>,
     ready: Condvar,
     done: Condvar,
 }
 
 struct State<T> {
-    queue: VecDeque<T>,
+    queue: VecDeque<(u64, T)>,
     idle: usize,
     alive: usize,
     closed: bool,
@@ -39,10 +43,11 @@ where
     T: Send + 'static,
     F: Fn(T) + Send + Sync + 'static,
 {
-    pub(crate) fn new(each: F) -> Workers<T, F> {
+    pub(crate) fn new(each: F, on_event: Option<EventHook>) -> Workers<T, F> {
         Workers {
             shared: Arc::new(Shared {
                 each,
+                on_event,
                 state: Mutex::new(State {
                     queue: VecDeque::new(),
                     idle: 0,
@@ -55,28 +60,30 @@ where
         }
     }
 
-    /// Submits `item` to run on a worker. Returns `false` if the pool is
+    /// Submits `(id, item)` to run on a worker. Returns `false` if the pool is
     /// closing or no thread could be started.
-    pub(crate) fn submit(&self, item: T) -> bool {
+    pub(crate) fn submit(&self, id: u64, item: T) -> bool {
         let mut state = self.shared.lock();
         if state.closed {
             return false;
         }
         if state.queue.len() < state.idle {
-            state.queue.push_back(item);
+            state.queue.push_back((id, item));
             self.shared.ready.notify_one();
             return true;
         }
         state.alive += 1;
         drop(state);
         let shared = Arc::clone(&self.shared);
-        let spawned = thread::Builder::new().spawn(move || worker_loop(shared, item));
-        if spawned.is_err() {
+        let spawned = thread::Builder::new().spawn(move || worker_loop(shared, id, item));
+        if let Err(err) = spawned {
             let mut state = self.shared.lock();
             state.alive -= 1;
             if state.alive == 0 {
                 self.shared.done.notify_all();
             }
+            drop(state);
+            emit_event(self.shared.on_event.as_ref(), Event::WorkerSpawnFailed(err));
             return false;
         }
         true
@@ -112,8 +119,7 @@ impl<T, F> Shared<T, F> {
     }
 }
 
-/// Decrements `alive` even if the caller's function panics, so shutdown can
-/// never hang.
+/// Decrements `alive` when a worker exits, so shutdown can never hang.
 struct Guard<T, F>(Arc<Shared<T, F>>);
 
 impl<T, F> Drop for Guard<T, F> {
@@ -126,25 +132,37 @@ impl<T, F> Drop for Guard<T, F> {
     }
 }
 
-fn worker_loop<T, F>(shared: Arc<Shared<T, F>>, first: T)
+fn run_one<T, F>(shared: &Shared<T, F>, id: u64, item: T)
+where
+    F: Fn(T),
+{
+    if panic::catch_unwind(AssertUnwindSafe(|| (shared.each)(item))).is_err() {
+        emit_event(
+            shared.on_event.as_ref(),
+            Event::DecisionPanicked { connection: id },
+        );
+    }
+}
+
+fn worker_loop<T, F>(shared: Arc<Shared<T, F>>, first_id: u64, first: T)
 where
     F: Fn(T),
 {
     let _guard = Guard(Arc::clone(&shared));
-    (shared.each)(first);
+    run_one(&shared, first_id, first);
     loop {
         let next = {
             let mut state = shared.lock();
-            if let Some(item) = state.queue.pop_front() {
-                Some(item)
+            if let Some(job) = state.queue.pop_front() {
+                Some(job)
             } else if state.closed {
                 None
             } else {
                 let deadline = Instant::now() + KEEPALIVE;
                 state.idle += 1;
-                let item = loop {
-                    if let Some(item) = state.queue.pop_front() {
-                        break Some(item);
+                let job = loop {
+                    if let Some(job) = state.queue.pop_front() {
+                        break Some(job);
                     }
                     if state.closed {
                         break None;
@@ -157,20 +175,20 @@ where
                         .wait_timeout(state, left)
                         .unwrap_or_else(PoisonError::into_inner);
                     state = guard;
-                    if let Some(item) = state.queue.pop_front() {
-                        break Some(item);
+                    if let Some(job) = state.queue.pop_front() {
+                        break Some(job);
                     }
                     if waited.timed_out() || state.closed {
                         break None;
                     }
                 };
                 state.idle -= 1;
-                item
+                job
             }
         };
-        let Some(item) = next else {
+        let Some((id, item)) = next else {
             return;
         };
-        (shared.each)(item);
+        run_one(&shared, id, item);
     }
 }

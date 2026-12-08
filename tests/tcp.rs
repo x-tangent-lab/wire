@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wire::Serving;
 use wire::tcp::{self, Connection};
+use wire::{Config, EndReason, Event, Keepalive, Serving};
 
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -34,7 +34,12 @@ fn serve(
     let address = listener.local_addr().unwrap();
     (
         address,
-        tcp::serve(listener, max_connections, None, each).unwrap(),
+        tcp::serve(
+            listener,
+            Config::new().max_connections(max_connections),
+            each,
+        )
+        .unwrap(),
     )
 }
 
@@ -110,8 +115,9 @@ fn a_side_that_has_finished_sending_still_gets_its_answer() {
         let number = connection.number();
         let teller = teller.clone();
         join(
-            connection.on_end(move |sent, received| {
-                let _ = teller.send((number, (sent, received)));
+            connection.on_end(move |ended| {
+                assert_eq!(ended.reason, EndReason::Eof);
+                let _ = teller.send((number, (ended.sent, ended.received)));
             }),
             port,
         );
@@ -202,7 +208,8 @@ fn dropping_it_ends_every_connection_and_closes_the_listener() {
         let server = TcpStream::connect((LOOPBACK, port)).unwrap();
         let done = teller.clone();
         connection
-            .on_end(move |_, _| {
+            .on_end(move |ended| {
+                assert_eq!(ended.reason, EndReason::Stopped);
                 let _ = done.send("ended");
             })
             .join(server);
@@ -259,15 +266,20 @@ fn a_connection_that_is_quiet_both_ways_for_too_long_ends() {
     let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let (teller, carried) = mpsc::channel();
-    let _serving = tcp::serve(listener, 64, Some(quiet), move |connection| {
-        let teller = teller.clone();
-        join(
-            connection.on_end(move |sent, received| {
-                let _ = teller.send((sent, received));
-            }),
-            port,
-        );
-    })
+    let _serving = tcp::serve(
+        listener,
+        Config::new().max_connections(64).idle(quiet),
+        move |connection| {
+            let teller = teller.clone();
+            join(
+                connection.on_end(move |ended| {
+                    assert_eq!(ended.reason, EndReason::Idle);
+                    let _ = teller.send((ended.sent, ended.received));
+                }),
+                port,
+            );
+        },
+    )
     .unwrap();
 
     let mut client = connect(address);
@@ -313,9 +325,13 @@ fn prepended_bytes_go_first_and_pre_join_timeouts_are_cleared() {
         if connection.client().read_exact(&mut header).is_ok() && &header == b"HEADER" {
             let teller = teller.clone();
             join(
-                connection.prepend(header).on_end(move |sent, received| {
-                    let _ = teller.send((sent, received));
-                }),
+                connection
+                    .prepend(header)
+                    .prepend_to_client(b"ACK:")
+                    .on_end(move |ended| {
+                        assert_eq!(ended.reason, EndReason::Eof);
+                        let _ = teller.send((ended.sent, ended.received));
+                    }),
                 port,
             );
         }
@@ -329,13 +345,13 @@ fn prepended_bytes_go_first_and_pre_join_timeouts_are_cleared() {
     client.write_all(&body).unwrap();
     client.shutdown(Shutdown::Write).unwrap();
 
-    assert_eq!(read_all(&client), "ok");
+    assert_eq!(read_all(&client), "ACK:ok");
     let mut expected = b"HEADER".to_vec();
     expected.extend_from_slice(&body);
     assert_eq!(received_by_server.recv_timeout(PATIENCE).unwrap(), expected);
     assert_eq!(
         carried.recv_timeout(PATIENCE),
-        Ok((expected.len() as u64, 2))
+        Ok((expected.len() as u64, 6))
     );
 }
 
@@ -392,16 +408,20 @@ fn backpressured_stream_stays_alive_while_draining_and_counts_every_byte() {
     let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let (teller, carried) = mpsc::channel();
-    let _serving = tcp::serve(listener, 64, Some(quiet), move |connection| {
-        let dest = TcpStream::connect((LOOPBACK, port)).unwrap();
-        small_buffer(dest.as_raw_fd(), libc::SO_SNDBUF);
-        let teller = teller.clone();
-        connection
-            .on_end(move |sent, received| {
-                let _ = teller.send((sent, received));
-            })
-            .join(dest);
-    })
+    let _serving = tcp::serve(
+        listener,
+        Config::new().max_connections(64).idle(quiet),
+        move |connection| {
+            let dest = TcpStream::connect((LOOPBACK, port)).unwrap();
+            small_buffer(dest.as_raw_fd(), libc::SO_SNDBUF);
+            let teller = teller.clone();
+            connection
+                .on_end(move |ended| {
+                    let _ = teller.send((ended.sent, ended.received));
+                })
+                .join(dest);
+        },
+    )
     .unwrap();
 
     let client = connect(address);
@@ -432,17 +452,20 @@ fn zero_quiet_time_ends_stream_on_join() {
     let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let (teller, carried) = mpsc::channel();
-    let _serving = tcp::serve(listener, 64, Some(Duration::ZERO), move |connection| {
-        let teller = teller.clone();
-        join(
-            connection
-                .prepend(b"ignored")
-                .on_end(move |sent, received| {
-                    let _ = teller.send((sent, received));
+    let _serving = tcp::serve(
+        listener,
+        Config::new().max_connections(64).idle(Duration::ZERO),
+        move |connection| {
+            let teller = teller.clone();
+            join(
+                connection.prepend(b"ignored").on_end(move |ended| {
+                    assert_eq!(ended.reason, EndReason::Idle);
+                    let _ = teller.send((ended.sent, ended.received));
                 }),
-            port,
-        );
-    })
+                port,
+            );
+        },
+    )
     .unwrap();
 
     let mut client = connect(address);
@@ -456,7 +479,6 @@ fn zero_quiet_time_ends_stream_on_join() {
 fn per_connection_limits_keepalive_and_stats() {
     use std::net::IpAddr;
     use std::os::fd::AsRawFd;
-    use wire::tcp::Keepalive;
 
     let server_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
     let port = server_listener.local_addr().unwrap().port();
@@ -484,57 +506,64 @@ fn per_connection_limits_keepalive_and_stats() {
     let address = listener.local_addr().unwrap();
     let (done_tx, done_rx) = mpsc::channel();
     let (ka_tx, ka_rx) = mpsc::channel();
-    let serving = tcp::serve(listener, 64, None, move |connection| {
-        let mut mode = [0u8; 1];
-        if connection.client().read_exact(&mut mode).is_err() {
-            return;
-        }
-        let dest = tcp::connect_from(
-            IpAddr::V4([127, 0, 0, 2].into()),
-            SocketAddr::from(([127, 0, 0, 1], port)),
-            PATIENCE,
-        )
-        .unwrap();
-        let done_tx = done_tx.clone();
-        let ka_tx = ka_tx.clone();
-        match mode[0] {
-            b'I' => connection
-                .idle(Some(Duration::from_millis(150)))
-                .on_end(move |s, r| {
-                    let _ = done_tx.send(('I', s, r));
-                })
-                .join(dest),
-            b'D' => connection
-                .max_duration(Duration::from_millis(200))
-                .on_end(move |s, r| {
-                    let _ = done_tx.send(('D', s, r));
-                })
-                .join(dest),
-            b'B' => {
-                let fd = dest.as_raw_fd();
-                connection
-                    .max_bytes(10)
-                    .keepalive(Keepalive {
-                        idle: Duration::from_secs(12),
-                        interval: Duration::from_secs(4),
-                        count: 5,
-                    })
-                    .on_end(move |s, r| {
-                        // Verify keepalive socket option took effect before drop.
-                        let _ = done_tx.send(('B', s, r));
-                    })
-                    .join(dest);
-                let _ = ka_tx.send(fd);
+    let serving = tcp::serve(
+        listener,
+        Config::new().max_connections(64),
+        move |connection| {
+            let mut mode = [0u8; 1];
+            if connection.client().read_exact(&mut mode).is_err() {
+                return;
             }
-            _ => {}
-        }
-    })
+            let dest = tcp::connect_from(
+                IpAddr::V4([127, 0, 0, 2].into()),
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                PATIENCE,
+            )
+            .unwrap();
+            let done_tx = done_tx.clone();
+            let ka_tx = ka_tx.clone();
+            match mode[0] {
+                b'I' => connection
+                    .idle(Some(Duration::from_millis(150)))
+                    .on_end(move |ended| {
+                        let _ = done_tx.send(('I', ended));
+                    })
+                    .join(dest),
+                b'D' => connection
+                    .max_duration(Duration::from_millis(200))
+                    .on_end(move |ended| {
+                        let _ = done_tx.send(('D', ended));
+                    })
+                    .join(dest),
+                b'B' => {
+                    let fd = dest.as_raw_fd();
+                    connection
+                        .max_bytes(10)
+                        .keepalive(Keepalive::new(
+                            Duration::from_secs(12),
+                            Duration::from_secs(4),
+                            5,
+                        ))
+                        .on_end(move |ended| {
+                            let _ = done_tx.send(('B', ended));
+                        })
+                        .join(dest);
+                    let _ = ka_tx.send(fd);
+                }
+                _ => {}
+            }
+        },
+    )
     .unwrap();
 
     // 1. Per-connection idle override ends quiet connection even though server idle is None.
     let mut c1 = connect(address);
     c1.write_all(b"I").unwrap();
-    assert_eq!(done_rx.recv_timeout(PATIENCE), Ok(('I', 0, 0)));
+    let (tag, ended) = done_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (tag, ended.sent, ended.received, ended.reason),
+        ('I', 0, 0, EndReason::Idle)
+    );
     assert_eq!(
         peer_rx.recv_timeout(PATIENCE),
         Ok(IpAddr::V4([127, 0, 0, 2].into()))
@@ -553,9 +582,10 @@ fn per_connection_limits_keepalive_and_stats() {
             thread::sleep(Duration::from_millis(30));
         }
     });
-    let (tag, s, r) = done_rx.recv_timeout(PATIENCE).unwrap();
+    let (tag, ended) = done_rx.recv_timeout(PATIENCE).unwrap();
     assert_eq!(tag, 'D');
-    assert!(s > 0 && r > 0);
+    assert_eq!(ended.reason, EndReason::MaxDuration);
+    assert!(ended.sent > 0 && ended.received > 0);
     assert!(started.elapsed() >= Duration::from_millis(180));
     writer.join().unwrap();
 
@@ -563,9 +593,10 @@ fn per_connection_limits_keepalive_and_stats() {
     let mut c3 = connect(address);
     c3.write_all(b"B0123456789extra").unwrap();
     let _ = ka_rx.recv_timeout(PATIENCE);
-    let (tag, s, r) = done_rx.recv_timeout(PATIENCE).unwrap();
+    let (tag, ended) = done_rx.recv_timeout(PATIENCE).unwrap();
     assert_eq!(tag, 'B');
-    assert_eq!(s + r, 10);
+    assert_eq!(ended.reason, EndReason::MaxBytes);
+    assert_eq!(ended.sent + ended.received, 10);
 
     let stats = serving.drain(Some(PATIENCE));
     assert_eq!(stats.active, 0);
@@ -649,8 +680,9 @@ fn reuseport_binds_multiple_servings_on_same_port() {
         }
     });
 
-    let s1 = tcp::serve(listener_a, 16, None, move |c| join(c, port)).unwrap();
-    let s2 = tcp::serve(listener_b, 16, None, move |c| join(c, port)).unwrap();
+    let config = Config::new().max_connections(16);
+    let s1 = tcp::serve(listener_a, config.clone(), move |c| join(c, port)).unwrap();
+    let s2 = tcp::serve(listener_b, config, move |c| join(c, port)).unwrap();
 
     for _ in 0..10 {
         let mut client = connect(addr);
@@ -661,4 +693,87 @@ fn reuseport_binds_multiple_servings_on_same_port() {
 
     let total = s1.drain(Some(PATIENCE)).joined + s2.drain(Some(PATIENCE)).joined;
     assert_eq!(total, 10);
+}
+
+/// `Serving::close` evicts a single joined or pre-join TCP connection without
+/// disturbing siblings, and `Config::on_event` reports decision panics.
+#[test]
+fn close_evicts_single_connection_and_on_event_reports_panics() {
+    let server_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let port = server_listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for conn in server_listener.incoming().flatten() {
+            thread::spawn(move || shout(conn));
+        }
+    });
+
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (joined_tx, joined_rx) = mpsc::channel();
+    let (pre_tx, pre_rx) = mpsc::channel();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+
+    let config = Config::new().max_connections(16).on_event(move |event| {
+        if let Event::DecisionPanicked { connection } = event {
+            let _ = event_tx.send(connection);
+        }
+    });
+    let serving = tcp::serve(listener, config, move |connection| {
+        let id = connection.number();
+        match id {
+            1 | 2 => {
+                let dest = TcpStream::connect((LOOPBACK, port)).unwrap();
+                let ended_tx = ended_tx.clone();
+                connection
+                    .on_end(move |ended| {
+                        let _ = ended_tx.send((id, ended));
+                    })
+                    .join(dest);
+                let _ = joined_tx.send(id);
+            }
+            3 => {
+                // Blocks pre-join waiting for client bytes until `Serving::close(3)`.
+                let _ = pre_tx.send(id);
+                let mut buf = [0u8; 8];
+                let _ = connection.client().read(&mut buf);
+            }
+            _ => panic!("expected test panic on {id}"),
+        }
+    })
+    .unwrap();
+
+    // Open two joined connections (#1 and #2); close #1 explicitly.
+    let mut c1 = connect(addr);
+    let mut c2 = connect(addr);
+    let id_a = joined_rx.recv_timeout(PATIENCE).unwrap();
+    let id_b = joined_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(id_a.min(id_b), 1);
+    assert_eq!(id_a.max(id_b), 2);
+
+    serving.close(1);
+    let (closed_id, ended) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(closed_id, 1);
+    assert_eq!(ended.reason, EndReason::Closed);
+    assert!(matches!(c1.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+
+    // Connection #2 stays unaffected and finishes cleanly.
+    c2.write_all(b"keep").unwrap();
+    c2.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read_all(&c2), "KEEP");
+    let (kept_id, ended2) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(kept_id, 2);
+    assert_eq!(ended2.reason, EndReason::Eof);
+
+    // Connection #3 sits in pre-join read; `Serving::close(3)` unblocks it immediately.
+    let mut c3 = connect(addr);
+    assert_eq!(pre_rx.recv_timeout(PATIENCE), Ok(3));
+    serving.close(3);
+    assert!(matches!(c3.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+
+    // Connection #4 panics inside `each`; `on_event` receives `DecisionPanicked { connection: 4 }`.
+    let _c4 = connect(addr);
+    assert_eq!(event_rx.recv_timeout(PATIENCE), Ok(4));
+
+    assert_eq!(serving.drain(Some(PATIENCE)).active, 0);
 }
