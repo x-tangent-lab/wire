@@ -19,7 +19,10 @@ use std::path::Path;
 use clic::Written;
 use rustix::event::{PollFd, PollFlags};
 
-use crate::{FileMode, Forward, Manager, Protocol, SocketFile, Span, listen_at, validate_forward};
+use crate::{
+    DropOutcome, FileMode, Forward, Manager, Protocol, SocketFile, Span, listen_at,
+    validate_forward,
+};
 
 /// Maximum length of a single control command line.
 const MAX_LINE: usize = 8192;
@@ -36,6 +39,7 @@ const MAX_OUTBUF: usize = 256 * 1024;
 /// Field order matters: `clients` and `listener` drop before `_file`.
 pub(crate) struct ControlServer {
     clients: Vec<ControlClient>,
+    next_id: u64,
     listener: UnixListener,
     _file: SocketFile,
 }
@@ -47,6 +51,7 @@ impl ControlServer {
         listener.set_nonblocking(true)?;
         Ok(ControlServer {
             clients: Vec::new(),
+            next_id: 0,
             listener,
             _file: file,
         })
@@ -92,7 +97,8 @@ impl ControlServer {
                 match self.listener.accept() {
                     Ok((stream, _)) => {
                         if stream.set_nonblocking(true).is_ok() {
-                            self.clients.push(ControlClient::new(stream));
+                            self.next_id += 1;
+                            self.clients.push(ControlClient::new(self.next_id, stream));
                         }
                     }
                     Err(err)
@@ -105,23 +111,42 @@ impl ControlServer {
             }
         }
     }
+
+    /// Delivers completed asynchronous replies (such as finished background
+    /// `drop` drains) to their originating clients and resumes any pipelined
+    /// input buffered behind them.
+    pub(crate) fn deliver_replies(&mut self, replies: Vec<(u64, String)>, manager: &mut Manager) {
+        for (client_id, reply) in replies {
+            let Some(pos) = self.clients.iter().position(|c| c.id == client_id) else {
+                continue;
+            };
+            let keep = self.clients[pos].deliver_deferred(&reply, manager);
+            if !keep {
+                self.clients.remove(pos);
+            }
+        }
+    }
 }
 
 struct ControlClient {
+    id: u64,
     stream: UnixStream,
     inbuf: Vec<u8>,
     outbuf: Vec<u8>,
     out_offset: usize,
+    pending_replies: usize,
     closing: bool,
 }
 
 impl ControlClient {
-    fn new(stream: UnixStream) -> ControlClient {
+    fn new(id: u64, stream: UnixStream) -> ControlClient {
         ControlClient {
+            id,
             stream,
             inbuf: Vec::new(),
             outbuf: Vec::new(),
             out_offset: 0,
+            pending_replies: 0,
             closing: false,
         }
     }
@@ -132,7 +157,10 @@ impl ControlClient {
 
     fn poll_flags(&self) -> PollFlags {
         let mut flags = PollFlags::empty();
-        if !self.closing && self.outbuf.len().saturating_sub(self.out_offset) < MAX_OUTBUF {
+        if !self.closing
+            && self.pending_replies == 0
+            && self.outbuf.len().saturating_sub(self.out_offset) < MAX_OUTBUF
+        {
             flags |= PollFlags::IN;
         }
         if self.has_pending_output() {
@@ -181,7 +209,10 @@ impl ControlClient {
         if revents.contains(PollFlags::OUT) && !self.flush_output() {
             return false;
         }
-        if !self.closing && revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+        if !self.closing
+            && self.pending_replies == 0
+            && revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+        {
             let mut chunk = [0u8; 4096];
             loop {
                 match self.stream.read(&mut chunk) {
@@ -200,7 +231,7 @@ impl ControlClient {
                         if !self.drain_lines(manager) {
                             return false;
                         }
-                        if self.closing {
+                        if self.closing || self.pending_replies > 0 {
                             break;
                         }
                     }
@@ -214,14 +245,34 @@ impl ControlClient {
             if !self.flush_output() {
                 return false;
             }
-            return self.has_pending_output();
+            return self.has_pending_output() || self.pending_replies > 0;
+        }
+        true
+    }
+
+    /// Delivers one deferred reply and resumes any buffered lines behind it.
+    fn deliver_deferred(&mut self, reply: &str, manager: &mut Manager) -> bool {
+        self.pending_replies = self.pending_replies.saturating_sub(1);
+        if !self.enqueue_reply(reply) {
+            return false;
+        }
+        if self.pending_replies == 0 && !self.inbuf.is_empty() && !self.drain_lines(manager) {
+            return false;
+        }
+        if self.closing {
+            if !self.flush_output() {
+                return false;
+            }
+            return self.has_pending_output() || self.pending_replies > 0;
         }
         true
     }
 
     fn drain_lines(&mut self, manager: &mut Manager) -> bool {
         let mut start = 0usize;
-        while let Some(rel) = self.inbuf[start..].iter().position(|&b| b == b'\n') {
+        while self.pending_replies == 0
+            && let Some(rel) = self.inbuf[start..].iter().position(|&b| b == b'\n')
+        {
             if rel > MAX_LINE {
                 self.inbuf.clear();
                 self.closing = true;
@@ -236,7 +287,7 @@ impl ControlClient {
         if start > 0 {
             self.inbuf.drain(..start);
         }
-        if self.inbuf.len() > MAX_LINE {
+        if self.pending_replies == 0 && self.inbuf.len() > MAX_LINE {
             self.inbuf.clear();
             self.closing = true;
             return self.enqueue_reply(&format!("err command line exceeds {MAX_LINE} bytes\n"));
@@ -252,25 +303,37 @@ impl ControlClient {
         if trimmed.is_empty() {
             return true;
         }
-        let reply = handle_command(trimmed, manager);
-        self.enqueue_reply(&reply)
+        match handle_command(trimmed, self.id, manager) {
+            CommandReply::Immediate(reply) => self.enqueue_reply(&reply),
+            CommandReply::Deferred => {
+                self.pending_replies += 1;
+                true
+            }
+        }
     }
 }
 
-fn handle_command(line: &str, manager: &mut Manager) -> String {
+enum CommandReply {
+    Immediate(String),
+    Deferred,
+}
+
+fn handle_command(line: &str, client_id: u64, manager: &mut Manager) -> CommandReply {
     let tokens = match split_tokens(line) {
         Ok(tokens) => tokens,
-        Err(err) => return format!("err {err}\n"),
+        Err(err) => return CommandReply::Immediate(format!("err {err}\n")),
     };
     let Some((cmd, rest)) = tokens.split_first() else {
-        return String::new();
+        return CommandReply::Immediate(String::new());
     };
     match cmd.as_str() {
-        "add" => handle_add(rest, manager),
-        "drop" => handle_drop(rest, manager),
-        "list" => handle_list(rest, manager),
-        "stats" => handle_stats(rest, manager),
-        other => format!("err unknown command `{other}` (expected: add, drop, list, stats)\n"),
+        "add" => CommandReply::Immediate(handle_add(rest, manager)),
+        "drop" => handle_drop(rest, client_id, manager),
+        "list" => CommandReply::Immediate(handle_list(rest, manager)),
+        "stats" => CommandReply::Immediate(handle_stats(rest, manager)),
+        other => CommandReply::Immediate(format!(
+            "err unknown command `{other}` (expected: add, drop, list, stats)\n"
+        )),
     }
 }
 
@@ -298,23 +361,30 @@ fn handle_add(args: &[String], manager: &mut Manager) -> String {
     }
 }
 
-fn handle_drop(args: &[String], manager: &mut Manager) -> String {
+fn handle_drop(args: &[String], client_id: u64, manager: &mut Manager) -> CommandReply {
     let Some((name, extra)) = args.split_first() else {
-        return "err usage: drop <name> [drain=<duration>]\n".into();
+        return CommandReply::Immediate("err usage: drop <name> [drain=<duration>]\n".into());
     };
     let mut drain = None;
     for arg in extra {
         let Some(value) = arg.strip_prefix("drain=") else {
-            return format!("err unknown option `{arg}` (expected `drain=<duration>`)\n");
+            return CommandReply::Immediate(format!(
+                "err unknown option `{arg}` (expected `drain=<duration>`)\n"
+            ));
         };
         match humantime::parse_duration(value) {
             Ok(dur) => drain = Some(dur),
-            Err(err) => return format!("err invalid `drain` duration `{value}`: {err}\n"),
+            Err(err) => {
+                return CommandReply::Immediate(format!(
+                    "err invalid `drain` duration `{value}`: {err}\n"
+                ));
+            }
         }
     }
-    match manager.drop_forward(name, drain) {
-        Ok(()) => format!("ok {name}\n"),
-        Err(err) => format!("err {err}\n"),
+    match manager.drop_forward(name, drain, client_id) {
+        Ok(DropOutcome::Done) => CommandReply::Immediate(format!("ok {name}\n")),
+        Ok(DropOutcome::Deferred) => CommandReply::Deferred,
+        Err(err) => CommandReply::Immediate(format!("err {err}\n")),
     }
 }
 
