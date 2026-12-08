@@ -3,7 +3,7 @@
 //! synchronous decision functions on cached workers, and delegates joined
 //! pairs to [`crate::bridge::PairPool`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -21,7 +21,10 @@ use crate::copy::Pump;
 use crate::idle;
 use crate::socket::{self, Keepalive};
 use crate::workers::Workers;
-use crate::{Counters, Serving, Wake};
+use crate::{
+    Config, Counters, EndReason, Ended, Event as WireEvent, EventHook, Serving, Wake, emit_event,
+    invoke_on_end,
+};
 
 /// Token for the listening socket.
 const LISTENER: u64 = 1;
@@ -185,7 +188,8 @@ impl<C: Stream> fmt::Debug for Connection<C> {
         f.debug_struct("Connection")
             .field("number", &self.number)
             .field("client", &self.client)
-            .field("prefix_len", &self.opts.prefix.len())
+            .field("prefix_to_dest_len", &self.opts.prefix_to_dest.len())
+            .field("prefix_to_client_len", &self.opts.prefix_to_client.len())
             .finish_non_exhaustive()
     }
 }
@@ -209,10 +213,23 @@ impl<C: Stream> Connection<C> {
     /// that they are sent to the destination first once joined.
     pub fn prepend(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         let bytes = bytes.into();
-        if self.opts.prefix.is_empty() {
-            self.opts.prefix = bytes;
+        if self.opts.prefix_to_dest.is_empty() {
+            self.opts.prefix_to_dest = bytes;
         } else {
-            self.opts.prefix.extend_from_slice(&bytes);
+            self.opts.prefix_to_dest.extend_from_slice(&bytes);
+        }
+        self
+    }
+
+    /// Attaches leading bytes to send non-blockingly back to
+    /// [`client`](Self::client) first once joined, before copying bytes from
+    /// the destination.
+    pub fn prepend_to_client(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        let bytes = bytes.into();
+        if self.opts.prefix_to_client.is_empty() {
+            self.opts.prefix_to_client = bytes;
+        } else {
+            self.opts.prefix_to_client.extend_from_slice(&bytes);
         }
         self
     }
@@ -245,12 +262,11 @@ impl<C: Stream> Connection<C> {
     }
 
     /// Registers a function to run once the joined connection has ended,
-    /// with the bytes that went to the destination and the bytes that came
-    /// back.
+    /// receiving an [`Ended`] summary.
     ///
     /// It runs on the serving loop thread, so it should stay brief and
     /// non-blocking. It is not called if the connection is never joined.
-    pub fn on_end(mut self, f: impl FnOnce(u64, u64) + Send + 'static) -> Self {
+    pub fn on_end(mut self, f: impl FnOnce(Ended) + Send + 'static) -> Self {
         self.opts.on_end = Some(Box::new(f));
         self
     }
@@ -265,7 +281,8 @@ impl<C: Stream> Connection<C> {
             return;
         };
         let destination: Box<dyn Carried> = Box::new(destination);
-        if self.pre_join.take_or_stop(self.number, &*destination) {
+        let aborted = self.pre_join.take_or_stop(self.number, &*destination);
+        if aborted.is_some() {
             client.end(Shutdown::Both);
         }
         self.inbox.push(Command::Join {
@@ -273,6 +290,7 @@ impl<C: Stream> Connection<C> {
             client,
             destination,
             opts: std::mem::take(&mut self.opts),
+            aborted,
         });
     }
 }
@@ -293,8 +311,7 @@ impl<C: Stream> Drop for Connection<C> {
 /// for each accepted connection.
 pub(crate) fn serve<L: Listening>(
     listener: L,
-    max_connections: usize,
-    idle: Option<Duration>,
+    config: Config,
     each: impl Fn(Connection<L::Client>) + Send + Sync + 'static,
 ) -> io::Result<Serving> {
     // A connection that has gone before it is accepted must not hold the
@@ -304,6 +321,9 @@ pub(crate) fn serve<L: Listening>(
     let epoll = epoll::create(CreateFlags::CLOEXEC)?;
     let pump = Pump::new()?;
     epoll::add(&epoll, &*wake, EventData::new_u64(WAKE), EventFlags::IN)?;
+    let max_connections = config.max_connections;
+    let idle = config.idle;
+    let on_event = config.on_event;
     let listener_armed = max_connections > 0;
     if listener_armed {
         epoll::add(
@@ -318,7 +338,7 @@ pub(crate) fn serve<L: Listening>(
     let loop_counters = Arc::clone(&counters);
     Serving::spawn(wake, counters, move || {
         let inbox = Arc::new(Inbox::new(Arc::clone(&loop_wake)));
-        let workers = Workers::new(each);
+        let workers = Workers::new(each, on_event.clone());
         let pool = PairPool::new(pump, idle, Arc::clone(&loop_counters));
         let mut engine = Engine {
             epoll,
@@ -334,6 +354,7 @@ pub(crate) fn serve<L: Listening>(
             pre_join: Arc::new(PreJoin::default()),
             inbox,
             workers,
+            on_event,
         };
         engine.run();
     })
@@ -346,6 +367,7 @@ enum Command<C: Stream> {
         client: Arc<C>,
         destination: Box<dyn Carried>,
         opts: JoinOptions,
+        aborted: Option<EndReason>,
     },
     Closed,
 }
@@ -387,6 +409,7 @@ struct PreJoin {
 #[derive(Default)]
 struct PreJoinState {
     sockets: HashMap<u64, Arc<dyn Carried>>,
+    aborted: HashSet<u64>,
     ended: bool,
 }
 
@@ -401,19 +424,36 @@ impl PreJoin {
     }
 
     fn forget(&self, id: u64) {
-        self.lock().sockets.remove(&id);
-    }
-
-    /// Removes `id` from pre-join tracking. If stopping already started,
-    /// immediately shuts down `destination` and returns `true`.
-    fn take_or_stop(&self, id: u64, destination: &dyn Carried) -> bool {
         let mut state = self.lock();
         state.sockets.remove(&id);
+        state.aborted.remove(&id);
+    }
+
+    /// Aborts a single pre-join connection requested via [`Serving::close`],
+    /// unblocking any read in progress on its worker thread.
+    fn abort(&self, id: u64) {
+        let mut state = self.lock();
+        if let Some(socket) = state.sockets.remove(&id) {
+            socket.end(Shutdown::Both);
+            state.aborted.insert(id);
+        }
+    }
+
+    /// Removes `id` from pre-join tracking. If stopping already started or
+    /// `id` was explicitly closed via [`Serving::close`], shuts down
+    /// `destination` immediately and returns the corresponding [`EndReason`].
+    fn take_or_stop(&self, id: u64, destination: &dyn Carried) -> Option<EndReason> {
+        let mut state = self.lock();
+        state.sockets.remove(&id);
+        let was_aborted = state.aborted.remove(&id);
         if state.ended {
             destination.end(Shutdown::Both);
-            true
+            Some(EndReason::Stopped)
+        } else if was_aborted {
+            destination.end(Shutdown::Both);
+            Some(EndReason::Closed)
         } else {
-            false
+            None
         }
     }
 
@@ -425,6 +465,7 @@ impl PreJoin {
             socket.end(Shutdown::Both);
         }
         state.sockets.clear();
+        state.aborted.clear();
     }
 
     fn lock(&self) -> MutexGuard<'_, PreJoinState> {
@@ -446,6 +487,7 @@ struct Engine<L: Listening, F> {
     pre_join: Arc<PreJoin>,
     inbox: Arc<Inbox<L::Client>>,
     workers: Workers<Connection<L::Client>, F>,
+    on_event: Option<EventHook>,
 }
 
 impl<L, F> Engine<L, F>
@@ -456,11 +498,13 @@ where
     fn run(&mut self) {
         let mut events: Vec<Event> = Vec::with_capacity(EVENT_BATCH);
         let mut commands: Vec<Command<L::Client>> = Vec::new();
+        let mut closes: Vec<u64> = Vec::new();
         while !self.wake.is_stopped() {
             let now = Instant::now();
             if self.wake.is_draining() {
                 self.close_listener();
                 self.process_inbox(&mut commands);
+                self.process_closes(&mut closes);
                 let expired = self.pool.expire(&self.epoll, now);
                 self.release(expired);
                 if self.active == 0 {
@@ -494,6 +538,7 @@ where
                             self.close_listener();
                         }
                         self.process_inbox(&mut commands);
+                        self.process_closes(&mut closes);
                     }
                     LISTENER => {
                         if !self.wake.is_draining() {
@@ -604,7 +649,7 @@ where
                         pre_join: Arc::clone(&self.pre_join),
                         handed_off: false,
                     };
-                    if self.workers.submit(connection) {
+                    if self.workers.submit(id, connection) {
                         self.active += 1;
                         self.counters.inc_accepted();
                         self.counters.inc_active();
@@ -615,15 +660,28 @@ where
                     }
                 }
                 Err(error) if gone_or_not_yet(&error) => break,
-                Err(_) => {
+                Err(error) => {
                     // The process is out of descriptors or memory. Pause
                     // accepting briefly while active connections keep running.
+                    emit_event(self.on_event.as_ref(), WireEvent::AcceptError(error));
                     self.accept_resume = Some(Instant::now() + ACCEPT_PAUSE);
                     break;
                 }
             }
         }
         self.sync_listener();
+    }
+
+    fn process_closes(&mut self, closes: &mut Vec<u64>) {
+        closes.clear();
+        self.wake.drain_closes(closes);
+        for id in closes.drain(..) {
+            if self.pool.close_one(&self.epoll, id, EndReason::Closed) {
+                self.release(1);
+            } else {
+                self.pre_join.abort(id);
+            }
+        }
     }
 
     fn process_inbox(&mut self, commands: &mut Vec<Command<L::Client>>) {
@@ -637,8 +695,23 @@ where
                     client,
                     destination,
                     opts,
+                    aborted,
                 } => {
-                    if !self
+                    if let Some(reason) = aborted {
+                        self.counters.inc_joined();
+                        client.end(Shutdown::Both);
+                        destination.end(Shutdown::Both);
+                        self.release(1);
+                        invoke_on_end(
+                            opts.on_end,
+                            Ended {
+                                sent: 0,
+                                received: 0,
+                                duration: Duration::ZERO,
+                                reason,
+                            },
+                        );
+                    } else if !self
                         .pool
                         .add(&self.epoll, id, Box::new(client), destination, opts)
                     {
@@ -664,14 +737,21 @@ where
                     client,
                     destination,
                     opts,
+                    aborted,
                     ..
                 } => {
                     client.end(Shutdown::Both);
                     destination.end(Shutdown::Both);
                     self.release(1);
-                    if let Some(f) = opts.on_end {
-                        f(0, 0);
-                    }
+                    invoke_on_end(
+                        opts.on_end,
+                        Ended {
+                            sent: 0,
+                            received: 0,
+                            duration: Duration::ZERO,
+                            reason: aborted.unwrap_or(EndReason::Stopped),
+                        },
+                    );
                 }
             }
         }

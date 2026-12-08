@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wire::Serving;
 use wire::udp::{self, Connection};
+use wire::{Config, EndReason, Event, Serving};
 
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -36,14 +36,19 @@ fn serve(
         let number = connection.number();
         let teller = teller.clone();
         connection
-            .on_end(move |sent, received| {
-                let _ = teller.send((number, (sent, received)));
+            .on_end(move |ended| {
+                let _ = teller.send((number, (ended.sent, ended.received)));
             })
             .join(toward(to));
     };
     let socket = UdpSocket::bind((address, 0)).unwrap();
     let address = socket.local_addr().unwrap();
-    let serving = udp::serve(socket, max_connections, idle, each).unwrap();
+    let serving = udp::serve(
+        socket,
+        Config::new().max_connections(max_connections).idle(idle),
+        each,
+    )
+    .unwrap();
     (address, ended, serving)
 }
 
@@ -165,12 +170,16 @@ fn ipv6_socket_exposes_local_address_and_first_datagram_for_routing() {
     let port = socket.local_addr().unwrap().port();
     let (seen_tx, seen_rx) = mpsc::channel();
     let to = shout.address;
-    let _serving = udp::serve(socket, 64, NEVER_QUIET, move |connection| {
-        let _ = seen_tx.send((connection.to(), connection.first().to_vec()));
-        if connection.first().starts_with(b"allow:") {
-            connection.join(toward(to));
-        }
-    })
+    let _serving = udp::serve(
+        socket,
+        Config::new().max_connections(64).idle(NEVER_QUIET),
+        move |connection| {
+            let _ = seen_tx.send((connection.to(), connection.first().to_vec()));
+            if connection.first().starts_with(b"allow:") {
+                connection.join(toward(to));
+            }
+        },
+    )
     .unwrap();
 
     let target = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
@@ -256,10 +265,14 @@ fn what_a_sender_writes_before_it_is_joined_is_kept_in_order() {
     let to = shout.address;
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let served = socket.local_addr().unwrap();
-    let _serving = udp::serve(socket, 64, NEVER_QUIET, move |connection| {
-        thread::sleep(Duration::from_millis(60));
-        connection.join(toward(to));
-    })
+    let _serving = udp::serve(
+        socket,
+        Config::new().max_connections(64).idle(NEVER_QUIET),
+        move |connection| {
+            thread::sleep(Duration::from_millis(60));
+            connection.join(toward(to));
+        },
+    )
     .unwrap();
 
     let sender = toward(served);
@@ -365,42 +378,50 @@ fn per_connection_limits_stats_drain_and_reuseport() {
     drop(second);
 
     let (ended_tx, ended_rx) = mpsc::channel();
-    let serving = udp::serve(socket, 64, NEVER_QUIET, move |connection| {
-        let dest = udp::connect_from(IpAddr::V4([127, 0, 0, 2].into()), to).unwrap();
-        let ended_tx = ended_tx.clone();
-        match connection.first() {
-            b"cap" => connection
-                .max_bytes(6)
-                .on_end(move |s, r| {
-                    let _ = ended_tx.send(("cap", s, r));
-                })
-                .join(dest),
-            b"short" => connection
-                .idle(Duration::from_millis(150))
-                .on_end(move |s, r| {
-                    let _ = ended_tx.send(("short", s, r));
-                })
-                .join(dest),
-            b"hard" => connection
-                .max_duration(Duration::from_millis(200))
-                .on_end(move |s, r| {
-                    let _ = ended_tx.send(("hard", s, r));
-                })
-                .join(dest),
-            _ => connection
-                .idle(Duration::from_millis(250))
-                .on_end(move |s, r| {
-                    let _ = ended_tx.send(("drain", s, r));
-                })
-                .join(dest),
-        }
-    })
+    let serving = udp::serve(
+        socket,
+        Config::new().max_connections(64).idle(NEVER_QUIET),
+        move |connection| {
+            let dest = udp::connect_from(IpAddr::V4([127, 0, 0, 2].into()), to).unwrap();
+            let ended_tx = ended_tx.clone();
+            match connection.first() {
+                b"cap" => connection
+                    .max_bytes(6)
+                    .on_end(move |ended| {
+                        let _ = ended_tx.send(("cap", ended));
+                    })
+                    .join(dest),
+                b"short" => connection
+                    .idle(Duration::from_millis(150))
+                    .on_end(move |ended| {
+                        let _ = ended_tx.send(("short", ended));
+                    })
+                    .join(dest),
+                b"hard" => connection
+                    .max_duration(Duration::from_millis(200))
+                    .on_end(move |ended| {
+                        let _ = ended_tx.send(("hard", ended));
+                    })
+                    .join(dest),
+                _ => connection
+                    .idle(Duration::from_millis(250))
+                    .on_end(move |ended| {
+                        let _ = ended_tx.send(("drain", ended));
+                    })
+                    .join(dest),
+            }
+        },
+    )
     .unwrap();
 
     // 1. `max_bytes = 6`: "cap" (3 sent) + "CAP" (3 received) = 6 -> ends immediately.
     let s1 = toward(served);
     assert_eq!(ask(&s1, b"cap"), b"CAP");
-    assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok(("cap", 3, 3)));
+    let (tag, ended) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (tag, ended.sent, ended.received, ended.reason),
+        ("cap", 3, 3, EndReason::MaxBytes)
+    );
     assert!(
         shout
             .sources()
@@ -411,7 +432,11 @@ fn per_connection_limits_stats_drain_and_reuseport() {
     // 2. Per-connection `idle` override (150ms vs 60s server default).
     let s2 = toward(served);
     assert_eq!(ask(&s2, b"short"), b"SHORT");
-    assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok(("short", 5, 5)));
+    let (tag, ended) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (tag, ended.sent, ended.received, ended.reason),
+        ("short", 5, 5, EndReason::Idle)
+    );
 
     // 3. Per-connection `max_duration` ends even while datagrams keep flowing.
     let s3 = toward(served);
@@ -425,11 +450,12 @@ fn per_connection_limits_stats_drain_and_reuseport() {
             thread::sleep(Duration::from_millis(40));
         }
     });
-    let (tag, sent, _) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    let (tag, ended) = ended_rx.recv_timeout(PATIENCE).unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     keep_sending.join().unwrap();
     assert_eq!(tag, "hard");
-    assert!(sent >= 4);
+    assert_eq!(ended.reason, EndReason::MaxDuration);
+    assert!(ended.sent >= 4);
     assert!(started.elapsed() < Duration::from_secs(2));
     // Wait out any trailing datagram sent just as `hard` closed, if any.
     while ended_rx.try_recv().is_ok() {}
@@ -448,8 +474,12 @@ fn per_connection_limits_stats_drain_and_reuseport() {
 
     let stats = draining.join().unwrap();
     let mut saw_drain = false;
-    while let Ok((tag, s, r)) = ended_rx.try_recv() {
-        if tag == "drain" && s == 4 && r == 4 {
+    while let Ok((tag, ended)) = ended_rx.try_recv() {
+        if tag == "drain"
+            && ended.sent == 4
+            && ended.received == 4
+            && ended.reason == EndReason::Idle
+        {
             saw_drain = true;
         }
     }
@@ -498,24 +528,28 @@ fn batched_replies_preserve_order_local_address_and_byte_caps() {
     let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     let (ended_tx, ended_rx) = mpsc::channel();
-    let serving = udp::serve(socket, 64, NEVER_QUIET, move |connection| {
-        let dest = toward(to);
-        let ended_tx = ended_tx.clone();
-        if connection.first() == b"limit" {
-            connection
-                .max_bytes(35)
-                .on_end(move |s, r| {
-                    let _ = ended_tx.send(("limit", s, r));
-                })
-                .join(dest);
-        } else {
-            connection
-                .on_end(move |s, r| {
-                    let _ = ended_tx.send(("burst", s, r));
-                })
-                .join(dest);
-        }
-    })
+    let serving = udp::serve(
+        socket,
+        Config::new().max_connections(64).idle(NEVER_QUIET),
+        move |connection| {
+            let dest = toward(to);
+            let ended_tx = ended_tx.clone();
+            if connection.first() == b"limit" {
+                connection
+                    .max_bytes(35)
+                    .on_end(move |ended| {
+                        let _ = ended_tx.send(("limit", ended.sent, ended.received));
+                    })
+                    .join(dest);
+            } else {
+                connection
+                    .on_end(move |ended| {
+                        let _ = ended_tx.send(("burst", ended.sent, ended.received));
+                    })
+                    .join(dest);
+            }
+        },
+    )
     .unwrap();
 
     // Target 127.0.0.2 so the connected client rejects replies lacking IP_PKTINFO.
@@ -559,4 +593,57 @@ fn batched_replies_preserve_order_local_address_and_byte_caps() {
         ended_rx.recv_timeout(PATIENCE),
         Ok(("burst", 5, expected_burst_bytes))
     );
+}
+
+/// `Config::on_event` reports `Event::Full` when UDP is at capacity, and
+/// `Serving::close` evicts a single UDP session with `EndReason::Closed`.
+#[test]
+fn udp_close_and_full_event_hook() {
+    let shout = Shout::at("127.0.0.1:0");
+    let to = shout.address;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let served = socket.local_addr().unwrap();
+
+    let (full_tx, full_rx) = mpsc::channel();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let config = Config::new()
+        .max_connections(1)
+        .idle(NEVER_QUIET)
+        .on_event(move |event| {
+            if matches!(event, Event::Full) {
+                let _ = full_tx.send(());
+            }
+        });
+    let serving = udp::serve(socket, config, move |connection| {
+        let id = connection.number();
+        let ended_tx = ended_tx.clone();
+        connection
+            .on_end(move |ended| {
+                let _ = ended_tx.send((id, ended));
+            })
+            .join(toward(to));
+    })
+    .unwrap();
+
+    let s1 = toward(served);
+    assert_eq!(ask(&s1, b"one"), b"ONE");
+
+    // Second sender hits max_connections = 1 -> emits `Event::Full`.
+    let s2 = toward(served);
+    s2.send(b"two").unwrap();
+    full_rx.recv_timeout(PATIENCE).unwrap();
+
+    // Explicitly close session #1 -> frees the slot with `EndReason::Closed`.
+    serving.close(1);
+    let (closed_id, ended) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(closed_id, 1);
+    assert_eq!(ended.reason, EndReason::Closed);
+    assert_eq!((ended.sent, ended.received), (3, 3));
+
+    // Now sender #2 gets the freed slot cleanly.
+    assert_eq!(ask(&s2, b"two"), b"TWO");
+    drop(serving);
+    let (id2, ended2) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(id2, 2);
+    assert_eq!(ended2.reason, EndReason::Stopped);
 }

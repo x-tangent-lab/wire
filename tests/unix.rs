@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wire::{tcp, unix};
+use wire::{Config, tcp, unix};
 
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -59,14 +59,18 @@ fn a_stream_is_carried_between_the_two_kinds_of_socket() {
     let from = folder.join("in.sock");
     let (teller, carried) = mpsc::channel();
     let listener = UnixListener::bind(&from).unwrap();
-    let _serving = unix::serve(listener, 64, None, move |connection| {
-        let teller = teller.clone();
-        connection
-            .on_end(move |sent, received| {
-                let _ = teller.send((sent, received));
-            })
-            .join(TcpStream::connect(to).unwrap());
-    })
+    let _serving = unix::serve(
+        listener,
+        Config::new().max_connections(64),
+        move |connection| {
+            let teller = teller.clone();
+            connection
+                .on_end(move |ended| {
+                    let _ = teller.send((ended.sent, ended.received));
+                })
+                .join(TcpStream::connect(to).unwrap());
+        },
+    )
     .unwrap();
     let client = UnixStream::connect(&from).unwrap();
     let finish = || client.shutdown(Shutdown::Write).unwrap();
@@ -83,14 +87,18 @@ fn a_stream_is_carried_between_the_two_kinds_of_socket() {
     let (teller, carried) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let from = listener.local_addr().unwrap();
-    let _serving = tcp::serve(listener, 64, None, move |connection| {
-        let teller = teller.clone();
-        connection
-            .on_end(move |sent, received| {
-                let _ = teller.send((sent, received));
-            })
-            .join(UnixStream::connect(&to).unwrap());
-    })
+    let _serving = tcp::serve(
+        listener,
+        Config::new().max_connections(64),
+        move |connection| {
+            let teller = teller.clone();
+            connection
+                .on_end(move |ended| {
+                    let _ = teller.send((ended.sent, ended.received));
+                })
+                .join(UnixStream::connect(&to).unwrap());
+        },
+    )
     .unwrap();
     let client = TcpStream::connect(from).unwrap();
     let finish = || client.shutdown(Shutdown::Write).unwrap();
@@ -113,11 +121,15 @@ fn stopping_ends_the_connections_of_a_unix_socket() {
     let from = folder.join("in.sock");
     let (teller, joining) = mpsc::channel();
     let listener = UnixListener::bind(&from).unwrap();
-    let serving = unix::serve(listener, 64, None, move |connection| {
-        let reached = TcpStream::connect(to).unwrap();
-        connection.join(reached);
-        let _ = teller.send(());
-    })
+    let serving = unix::serve(
+        listener,
+        Config::new().max_connections(64),
+        move |connection| {
+            let reached = TcpStream::connect(to).unwrap();
+            connection.join(reached);
+            let _ = teller.send(());
+        },
+    )
     .unwrap();
 
     let mut client = UnixStream::connect(&from).unwrap();

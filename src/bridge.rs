@@ -19,7 +19,7 @@ use crate::idle::{self, Deadlines};
 use crate::socket::Keepalive;
 use crate::stream::Stream;
 use crate::stream::carried::Carried;
-use crate::{Counters, OnEnd, Stats, Wake};
+use crate::{Config, Counters, EndReason, Ended, OnEnd, Stats, Wake, invoke_on_end};
 
 /// Token for the `eventfd` that wakes the `epoll` loop.
 pub(crate) const WAKE: u64 = 0;
@@ -27,10 +27,63 @@ pub(crate) const WAKE: u64 = 0;
 /// Maximum `epoll` events pulled per wait call.
 const EVENT_BATCH: usize = 64;
 
+/// Why [`Bridge::join`] or [`Pair::join`] refused a stream pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JoinErrorKind {
+    /// The bridge is currently at its `max_connections` capacity; retrying
+    /// after another pair finishes may succeed.
+    Full,
+    /// The bridge is draining or stopped and will not accept new pairs.
+    Closed,
+}
+
+/// Error returned by [`Bridge::join`] or [`Pair::join`], carrying back both
+/// untouched streams and the reason handoff failed.
+pub struct JoinError<A, B> {
+    kind: JoinErrorKind,
+    a: A,
+    b: B,
+}
+
+impl<A, B> JoinError<A, B> {
+    /// Returns why the pair was not accepted.
+    pub fn kind(&self) -> JoinErrorKind {
+        self.kind
+    }
+
+    /// Consumes the error and returns both untouched streams `(a, b)`.
+    pub fn into_streams(self) -> (A, B) {
+        (self.a, self.b)
+    }
+}
+
+impl<A: fmt::Debug, B: fmt::Debug> fmt::Debug for JoinError<A, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinError")
+            .field("kind", &self.kind)
+            .field("a", &self.a)
+            .field("b", &self.b)
+            .finish()
+    }
+}
+
+impl<A, B> fmt::Display for JoinError<A, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            JoinErrorKind::Full => f.write_str("bridge is at max_connections capacity"),
+            JoinErrorKind::Closed => f.write_str("bridge is draining or stopped"),
+        }
+    }
+}
+
+impl<A: fmt::Debug, B: fmt::Debug> std::error::Error for JoinError<A, B> {}
+
 /// Per-connection options applied when joining two streams.
 #[derive(Default)]
 pub(crate) struct JoinOptions {
-    pub(crate) prefix: Vec<u8>,
+    pub(crate) prefix_to_dest: Vec<u8>,
+    pub(crate) prefix_to_client: Vec<u8>,
     /// `None` inherits the server/bridge default; `Some(opt)` overrides it.
     pub(crate) idle: Option<Option<Duration>>,
     pub(crate) max_duration: Option<Duration>,
@@ -50,6 +103,7 @@ struct Joined {
     idle: Option<Duration>,
     hard_deadline: Option<Instant>,
     max_bytes: Option<u64>,
+    joined_at: Instant,
     last: Instant,
     on_end: Option<OnEnd>,
 }
@@ -110,63 +164,149 @@ impl PairPool {
     ) -> bool {
         self.counters.inc_joined();
         let effective_idle = opts.idle.unwrap_or(self.default_idle);
-        let zero_limit = effective_idle.is_some_and(|d| d.is_zero())
-            || opts.max_duration.is_some_and(|d| d.is_zero())
-            || opts.max_bytes == Some(0);
-        if zero_limit
-            || client.prepare_joined(opts.keepalive).is_err()
+        let immediate_reason = if opts.max_bytes == Some(0) {
+            Some(EndReason::MaxBytes)
+        } else if opts.max_duration.is_some_and(|d| d.is_zero()) {
+            Some(EndReason::MaxDuration)
+        } else if effective_idle.is_some_and(|d| d.is_zero()) {
+            Some(EndReason::Idle)
+        } else if client.prepare_joined(opts.keepalive).is_err()
             || dest.prepare_joined(opts.keepalive).is_err()
         {
+            Some(EndReason::Broken)
+        } else {
+            None
+        };
+        if let Some(reason) = immediate_reason {
             client.end(Shutdown::Both);
             dest.end(Shutdown::Both);
-            if let Some(f) = opts.on_end {
-                f(0, 0);
-            }
+            invoke_on_end(
+                opts.on_end,
+                Ended {
+                    sent: 0,
+                    received: 0,
+                    duration: Duration::ZERO,
+                    reason,
+                },
+            );
             return false;
         }
 
-        let mut to_dest = Half::with_prefix(opts.prefix);
+        let joined_at = Instant::now();
+        let mut to_dest = Half::with_prefix(opts.prefix_to_dest);
+        let mut to_client = Half::with_prefix(opts.prefix_to_client);
+
         if to_dest.has_pending() {
             match Pump::flush(&mut to_dest, &*dest, opts.max_bytes) {
                 Step::Open { written } | Step::Eof { written } => {
                     self.counters.add_sent(written);
                 }
-                Step::Limit { written } | Step::Broken { written } => {
+                Step::Limit { written } => {
                     self.counters.add_sent(written);
-                    let sent = to_dest.bytes;
                     client.end(Shutdown::Both);
                     dest.end(Shutdown::Both);
-                    if let Some(f) = opts.on_end {
-                        f(sent, 0);
-                    }
+                    invoke_on_end(
+                        opts.on_end,
+                        Ended {
+                            sent: to_dest.bytes,
+                            received: 0,
+                            duration: joined_at.elapsed(),
+                            reason: EndReason::MaxBytes,
+                        },
+                    );
+                    return false;
+                }
+                Step::Broken { written } => {
+                    self.counters.add_sent(written);
+                    client.end(Shutdown::Both);
+                    dest.end(Shutdown::Both);
+                    invoke_on_end(
+                        opts.on_end,
+                        Ended {
+                            sent: to_dest.bytes,
+                            received: 0,
+                            duration: joined_at.elapsed(),
+                            reason: EndReason::Broken,
+                        },
+                    );
                     return false;
                 }
             }
         }
 
-        let now = Instant::now();
-        let hard_deadline = opts.max_duration.and_then(|limit| now.checked_add(limit));
+        if to_client.has_pending() {
+            let budget = opts
+                .max_bytes
+                .map(|limit| limit.saturating_sub(to_dest.bytes));
+            match Pump::flush(&mut to_client, &*client, budget) {
+                Step::Open { written } | Step::Eof { written } => {
+                    self.counters.add_received(written);
+                }
+                Step::Limit { written } => {
+                    self.counters.add_received(written);
+                    client.end(Shutdown::Both);
+                    dest.end(Shutdown::Both);
+                    invoke_on_end(
+                        opts.on_end,
+                        Ended {
+                            sent: to_dest.bytes,
+                            received: to_client.bytes,
+                            duration: joined_at.elapsed(),
+                            reason: EndReason::MaxBytes,
+                        },
+                    );
+                    return false;
+                }
+                Step::Broken { written } => {
+                    self.counters.add_received(written);
+                    client.end(Shutdown::Both);
+                    dest.end(Shutdown::Both);
+                    invoke_on_end(
+                        opts.on_end,
+                        Ended {
+                            sent: to_dest.bytes,
+                            received: to_client.bytes,
+                            duration: joined_at.elapsed(),
+                            reason: EndReason::Broken,
+                        },
+                    );
+                    return false;
+                }
+            }
+        }
+
+        let hard_deadline = opts
+            .max_duration
+            .and_then(|limit| joined_at.checked_add(limit));
         let mut entry = Joined {
             client,
             dest,
             client_events: None,
             dest_events: None,
             to_dest,
-            to_client: Half::default(),
+            to_client,
             idle: effective_idle,
             hard_deadline,
             max_bytes: opts.max_bytes,
-            last: now,
+            joined_at,
+            last: joined_at,
             on_end: opts.on_end,
         };
         if !sync_pair(epoll, id, &mut entry) {
-            let sent = entry.to_dest.bytes;
+            let (sent, received) = (entry.to_dest.bytes, entry.to_client.bytes);
+            let duration = entry.joined_at.elapsed();
             unregister_pair(epoll, &mut entry);
             entry.client.end(Shutdown::Both);
             entry.dest.end(Shutdown::Both);
-            if let Some(f) = entry.on_end {
-                f(sent, 0);
-            }
+            invoke_on_end(
+                entry.on_end.take(),
+                Ended {
+                    sent,
+                    received,
+                    duration,
+                    reason: EndReason::Broken,
+                },
+            );
             return false;
         }
         if let Some(deadline) = entry.deadline() {
@@ -191,7 +331,7 @@ impl PairPool {
         let writable = flags.intersects(EventFlags::OUT | EventFlags::ERR | EventFlags::HUP);
         let readable = flags.intersects(EventFlags::IN | EventFlags::ERR | EventFlags::HUP);
         let mut moved_any = false;
-        let mut end_now = false;
+        let mut end_reason: Option<EndReason> = None;
 
         if is_dest {
             if writable && entry.to_dest.has_pending() {
@@ -201,13 +341,21 @@ impl PairPool {
                         self.counters.add_sent(written);
                         moved_any |= written > 0;
                     }
-                    Step::Limit { written } | Step::Broken { written } => {
+                    Step::Limit { written } => {
                         self.counters.add_sent(written);
-                        end_now = true;
+                        end_reason = Some(EndReason::MaxBytes);
+                    }
+                    Step::Broken { written } => {
+                        self.counters.add_sent(written);
+                        end_reason = Some(EndReason::Broken);
                     }
                 }
             }
-            if !end_now && readable && !entry.to_client.eof && !entry.to_client.has_pending() {
+            if end_reason.is_none()
+                && readable
+                && !entry.to_client.eof
+                && !entry.to_client.has_pending()
+            {
                 let budget = entry.remaining_budget();
                 match self
                     .pump
@@ -217,9 +365,13 @@ impl PairPool {
                         self.counters.add_received(written);
                         moved_any |= written > 0;
                     }
-                    Step::Limit { written } | Step::Broken { written } => {
+                    Step::Limit { written } => {
                         self.counters.add_received(written);
-                        end_now = true;
+                        end_reason = Some(EndReason::MaxBytes);
+                    }
+                    Step::Broken { written } => {
+                        self.counters.add_received(written);
+                        end_reason = Some(EndReason::Broken);
                     }
                 }
             }
@@ -231,13 +383,21 @@ impl PairPool {
                         self.counters.add_received(written);
                         moved_any |= written > 0;
                     }
-                    Step::Limit { written } | Step::Broken { written } => {
+                    Step::Limit { written } => {
                         self.counters.add_received(written);
-                        end_now = true;
+                        end_reason = Some(EndReason::MaxBytes);
+                    }
+                    Step::Broken { written } => {
+                        self.counters.add_received(written);
+                        end_reason = Some(EndReason::Broken);
                     }
                 }
             }
-            if !end_now && readable && !entry.to_dest.eof && !entry.to_dest.has_pending() {
+            if end_reason.is_none()
+                && readable
+                && !entry.to_dest.eof
+                && !entry.to_dest.has_pending()
+            {
                 let budget = entry.remaining_budget();
                 match self
                     .pump
@@ -247,27 +407,31 @@ impl PairPool {
                         self.counters.add_sent(written);
                         moved_any |= written > 0;
                     }
-                    Step::Limit { written } | Step::Broken { written } => {
+                    Step::Limit { written } => {
                         self.counters.add_sent(written);
-                        end_now = true;
+                        end_reason = Some(EndReason::MaxBytes);
+                    }
+                    Step::Broken { written } => {
+                        self.counters.add_sent(written);
+                        end_reason = Some(EndReason::Broken);
                     }
                 }
             }
         }
 
-        if end_now {
-            self.finish(epoll, id, false);
+        if let Some(reason) = end_reason {
+            self.finish(epoll, id, reason);
             return true;
         }
         if moved_any {
             entry.last = Instant::now();
         }
         if entry.to_dest.eof && entry.to_client.eof {
-            self.finish(epoll, id, true);
+            self.finish(epoll, id, EndReason::Eof);
             return true;
         }
         if !sync_pair(epoll, id, entry) {
-            self.finish(epoll, id, false);
+            self.finish(epoll, id, EndReason::Broken);
             return true;
         }
         false
@@ -276,16 +440,22 @@ impl PairPool {
     /// Expires connections whose idle or hard lifetime deadline has elapsed.
     /// Returns how many connections ended.
     pub(crate) fn expire(&mut self, epoll: &OwnedFd, now: Instant) -> usize {
-        let mut expired = Vec::new();
+        let mut expired: Vec<(u64, EndReason)> = Vec::new();
         let joined = &self.joined;
         self.deadlines.expire(
             now,
             |id| joined.get(&id).and_then(Joined::deadline),
-            |id| expired.push(id),
+            |id| {
+                let reason = joined
+                    .get(&id)
+                    .filter(|entry| entry.hard_deadline.is_some_and(|d| now >= d))
+                    .map_or(EndReason::Idle, |_| EndReason::MaxDuration);
+                expired.push((id, reason));
+            },
         );
         let count = expired.len();
-        for id in expired {
-            self.finish(epoll, id, false);
+        for (id, reason) in expired {
+            self.finish(epoll, id, reason);
         }
         count
     }
@@ -294,34 +464,49 @@ impl PairPool {
         self.deadlines.next_timeout(now)
     }
 
-    /// Force-closes every active pair and invokes each `on_end`.
+    /// Closes one active pair with `reason`. Returns `true` if the pair was
+    /// present and removed.
+    pub(crate) fn close_one(&mut self, epoll: &OwnedFd, id: u64, reason: EndReason) -> bool {
+        if self.joined.contains_key(&id) {
+            self.finish(epoll, id, reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Force-closes every active pair with [`EndReason::Stopped`] and invokes
+    /// each `on_end`.
     pub(crate) fn close_all(&mut self, epoll: &OwnedFd) -> usize {
         let ids: Vec<u64> = self.joined.keys().copied().collect();
         let count = ids.len();
         for id in ids {
-            self.finish(epoll, id, false);
+            self.finish(epoll, id, EndReason::Stopped);
         }
         count
     }
 
-    fn finish(&mut self, epoll: &OwnedFd, id: u64, clean: bool) {
+    fn finish(&mut self, epoll: &OwnedFd, id: u64, reason: EndReason) {
         let Some(mut entry) = self.joined.remove(&id) else {
             return;
         };
         unregister_pair(epoll, &mut entry);
-        if !clean {
+        if reason != EndReason::Eof {
             entry.client.end(Shutdown::Both);
             entry.dest.end(Shutdown::Both);
         }
-        let (sent, received) = (entry.to_dest.bytes, entry.to_client.bytes);
+        let summary = Ended {
+            sent: entry.to_dest.bytes,
+            received: entry.to_client.bytes,
+            duration: entry.joined_at.elapsed(),
+            reason,
+        };
         let on_end = entry.on_end.take();
         drop(entry);
         let joined = &self.joined;
         self.deadlines
             .compact(joined.len(), |id| joined.contains_key(&id));
-        if let Some(f) = on_end {
-            f(sent, received);
-        }
+        invoke_on_end(on_end, summary);
     }
 }
 
@@ -466,7 +651,8 @@ impl<A: Stream, B: Stream> fmt::Debug for Pair<'_, A, B> {
         f.debug_struct("Pair")
             .field("a", &self.a)
             .field("b", &self.b)
-            .field("prefix_len", &self.opts.prefix.len())
+            .field("prefix_to_b_len", &self.opts.prefix_to_dest.len())
+            .field("prefix_to_a_len", &self.opts.prefix_to_client.len())
             .finish_non_exhaustive()
     }
 }
@@ -475,10 +661,21 @@ impl<A: Stream, B: Stream> Pair<'_, A, B> {
     /// Sends `bytes` to `b` before copying unread bytes from `a`.
     pub fn prepend(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         let bytes = bytes.into();
-        if self.opts.prefix.is_empty() {
-            self.opts.prefix = bytes;
+        if self.opts.prefix_to_dest.is_empty() {
+            self.opts.prefix_to_dest = bytes;
         } else {
-            self.opts.prefix.extend_from_slice(&bytes);
+            self.opts.prefix_to_dest.extend_from_slice(&bytes);
+        }
+        self
+    }
+
+    /// Sends `bytes` to `a` before copying unread bytes from `b`.
+    pub fn prepend_to_a(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        let bytes = bytes.into();
+        if self.opts.prefix_to_client.is_empty() {
+            self.opts.prefix_to_client = bytes;
+        } else {
+            self.opts.prefix_to_client.extend_from_slice(&bytes);
         }
         self
     }
@@ -508,8 +705,8 @@ impl<A: Stream, B: Stream> Pair<'_, A, B> {
     }
 
     /// Registers a brief callback invoked on the bridge loop thread once this
-    /// pair ends, receiving `(sent_a_to_b, received_b_to_a)`.
-    pub fn on_end(mut self, f: impl FnOnce(u64, u64) + Send + 'static) -> Self {
+    /// pair ends.
+    pub fn on_end(mut self, f: impl FnOnce(Ended) + Send + 'static) -> Self {
         self.opts.on_end = Some(Box::new(f));
         self
     }
@@ -517,12 +714,24 @@ impl<A: Stream, B: Stream> Pair<'_, A, B> {
     /// Hands both streams off immediately to the [`Bridge`], returning the
     /// assigned connection number.
     ///
-    /// Returns `Err((a, b))` without closing the streams if the bridge is at
-    /// `max_connections`, draining, or stopped.
-    pub fn join(self) -> Result<u64, (A, B)> {
+    /// Returns [`JoinError`] carrying both untouched streams if the bridge is
+    /// at `max_connections` ([`JoinErrorKind::Full`]) or draining/stopped
+    /// ([`JoinErrorKind::Closed`]).
+    pub fn join(self) -> Result<u64, JoinError<A, B>> {
         let mut state = self.bridge.shared.lock();
-        if !state.accepting || state.active >= self.bridge.shared.max_connections {
-            return Err((self.a, self.b));
+        if !state.accepting {
+            return Err(JoinError {
+                kind: JoinErrorKind::Closed,
+                a: self.a,
+                b: self.b,
+            });
+        }
+        if state.active >= self.bridge.shared.max_connections {
+            return Err(JoinError {
+                kind: JoinErrorKind::Full,
+                a: self.a,
+                b: self.b,
+            });
         }
         state.active += 1;
         state.next_id += 1;
@@ -542,16 +751,15 @@ impl<A: Stream, B: Stream> Pair<'_, A, B> {
 }
 
 impl Bridge {
-    /// Starts a standalone `epoll` + `splice(2)` pump accepting up to
-    /// `max_connections` concurrent pairs with default quiet time `idle`.
-    pub fn new(max_connections: usize, idle: Option<Duration>) -> io::Result<Bridge> {
+    /// Starts a standalone `epoll` + `splice(2)` pump configured by `config`.
+    pub fn new(config: Config) -> io::Result<Bridge> {
         let wake = Arc::new(Wake::new()?);
         let epoll = epoll::create(CreateFlags::CLOEXEC)?;
         let pump = Pump::new()?;
         epoll::add(&epoll, &*wake, EventData::new_u64(WAKE), EventFlags::IN)?;
         let counters = Arc::new(Counters::default());
         let shared = Arc::new(BridgeShared {
-            max_connections,
+            max_connections: config.max_connections,
             state: Mutex::new(BridgeState {
                 queue: VecDeque::new(),
                 active: 0,
@@ -562,8 +770,16 @@ impl Bridge {
         let loop_wake = Arc::clone(&wake);
         let loop_counters = Arc::clone(&counters);
         let loop_shared = Arc::clone(&shared);
+        let default_idle = config.idle;
         let running = thread::Builder::new().spawn(move || {
-            run_bridge(epoll, pump, idle, loop_wake, loop_counters, loop_shared);
+            run_bridge(
+                epoll,
+                pump,
+                default_idle,
+                loop_wake,
+                loop_counters,
+                loop_shared,
+            );
         })?;
         Ok(Bridge {
             wake,
@@ -584,8 +800,15 @@ impl Bridge {
     }
 
     /// Joins `a` and `b` immediately using the bridge's default settings.
-    pub fn join<A: Stream, B: Stream>(&self, a: A, b: B) -> Result<u64, (A, B)> {
+    pub fn join<A: Stream, B: Stream>(&self, a: A, b: B) -> Result<u64, JoinError<A, B>> {
         self.pair(a, b).join()
+    }
+
+    /// Requests immediate closure of active pair `number`, invoking its
+    /// `on_end` callback with [`EndReason::Closed`]. Non-blocking and a no-op
+    /// if `number` has already ended.
+    pub fn close(&self, number: u64) {
+        self.wake.request_close(number);
     }
 
     /// Returns a live snapshot of connection and byte counters.
@@ -628,6 +851,7 @@ fn run_bridge(
     let mut pool = PairPool::new(pump, default_idle, Arc::clone(&counters));
     let mut events: Vec<Event> = Vec::with_capacity(EVENT_BATCH);
     let mut pending: Vec<BridgeCmd> = Vec::new();
+    let mut closes: Vec<u64> = Vec::new();
     let release = |n: usize| {
         if n > 0 {
             let mut state = shared.lock();
@@ -642,13 +866,21 @@ fn run_bridge(
         let now = Instant::now();
         let expired = pool.expire(&epoll, now);
         release(expired);
-        // Drain queued commands that arrived right before `accepting` flipped false.
+        // Drain queued joins first so an immediately following `close(id)`
+        // always finds the pair in `pool`.
         {
             let mut state = shared.lock();
             pending.extend(state.queue.drain(..));
         }
         for cmd in pending.drain(..) {
             if !pool.add(&epoll, cmd.id, cmd.client, cmd.dest, cmd.opts) {
+                release(1);
+            }
+        }
+        closes.clear();
+        wake.drain_closes(&mut closes);
+        for id in closes.drain(..) {
+            if pool.close_one(&epoll, id, EndReason::Closed) {
                 release(1);
             }
         }
@@ -703,8 +935,14 @@ fn run_bridge(
         cmd.client.end(Shutdown::Both);
         cmd.dest.end(Shutdown::Both);
         release(1);
-        if let Some(f) = cmd.opts.on_end {
-            f(0, 0);
-        }
+        invoke_on_end(
+            cmd.opts.on_end,
+            Ended {
+                sent: 0,
+                received: 0,
+                duration: Duration::ZERO,
+                reason: EndReason::Stopped,
+            },
+        );
     }
 }

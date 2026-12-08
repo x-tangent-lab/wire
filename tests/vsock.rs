@@ -3,12 +3,13 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use wire::tcp;
 use wire::vsock::{self, Addr, CID_ANY, CID_HOST, CID_LOCAL, PORT_ANY, VsockListener, VsockStream};
+use wire::{Config, EndReason, tcp};
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -66,6 +67,9 @@ fn carries_streams_between_vsock_and_tcp() {
     let Some(vsock_listener) = bind_loopback_vsock() else {
         return;
     };
+    // Verify `OwnedFd` round-trip conversion on `VsockListener`.
+    let raw_fd: OwnedFd = vsock_listener.into();
+    let vsock_listener = VsockListener::from(raw_fd);
     let vsock_addr = vsock_listener.local_addr().unwrap();
     let big = "ping".repeat(30_000);
     let expected = big.to_uppercase() + "!";
@@ -75,26 +79,34 @@ fn carries_streams_between_vsock_and_tcp() {
     let tcp_to = tcp_server.local_addr().unwrap();
     thread::spawn(move || shout(tcp_server.accept().unwrap().0));
     let (done_tx, done_rx) = mpsc::channel();
-    let serving = vsock::serve(vsock_listener, 16, None, move |connection| {
-        let done_tx = done_tx.clone();
-        connection
-            .on_end(move |s, r| {
-                let _ = done_tx.send((s, r));
-            })
-            .join(TcpStream::connect(tcp_to).unwrap());
-    })
+    let serving = vsock::serve(
+        vsock_listener,
+        Config::new().max_connections(16),
+        move |connection| {
+            let done_tx = done_tx.clone();
+            connection
+                .on_end(move |ended| {
+                    let _ = done_tx.send(ended);
+                })
+                .join(TcpStream::connect(tcp_to).unwrap());
+        },
+    )
     .unwrap();
 
-    let mut client = VsockStream::connect(vsock_addr).unwrap();
-    client.write_all(big.as_bytes()).unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
+    // Verify `OwnedFd` round-trip and `try_clone` on `VsockStream`.
+    let client = VsockStream::connect(vsock_addr).unwrap();
+    let client = VsockStream::from(OwnedFd::from(client));
+    let mut writer = client.try_clone().unwrap();
+    let mut reader = client;
+    writer.write_all(big.as_bytes()).unwrap();
+    writer.shutdown(Shutdown::Write).unwrap();
     let mut reply = String::new();
-    client.read_to_string(&mut reply).unwrap();
+    reader.read_to_string(&mut reply).unwrap();
     assert_eq!(reply, expected);
-    assert_eq!(
-        done_rx.recv_timeout(PATIENCE),
-        Ok((big.len() as u64, expected.len() as u64))
-    );
+    let ended = done_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(ended.sent, big.len() as u64);
+    assert_eq!(ended.received, expected.len() as u64);
+    assert_eq!(ended.reason, EndReason::Eof);
 
     drop(serving);
     assert!(VsockStream::connect_timeout(vsock_addr, Duration::from_millis(200)).is_err());
@@ -108,14 +120,18 @@ fn carries_streams_between_vsock_and_tcp() {
     let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_from = tcp_listener.local_addr().unwrap();
     let (done_tx, done_rx) = mpsc::channel();
-    let _serving = tcp::serve(tcp_listener, 16, None, move |connection| {
-        let done_tx = done_tx.clone();
-        connection
-            .on_end(move |s, r| {
-                let _ = done_tx.send((s, r));
-            })
-            .join(VsockStream::connect(vsock_to).unwrap());
-    })
+    let _serving = tcp::serve(
+        tcp_listener,
+        Config::new().max_connections(16),
+        move |connection| {
+            let done_tx = done_tx.clone();
+            connection
+                .on_end(move |ended| {
+                    let _ = done_tx.send(ended);
+                })
+                .join(VsockStream::connect(vsock_to).unwrap());
+        },
+    )
     .unwrap();
 
     let mut client = TcpStream::connect(tcp_from).unwrap();
@@ -124,7 +140,10 @@ fn carries_streams_between_vsock_and_tcp() {
     let mut reply = String::new();
     client.read_to_string(&mut reply).unwrap();
     assert_eq!(reply, "HELLO VSOCK!");
-    assert_eq!(done_rx.recv_timeout(PATIENCE), Ok((11, 12)));
+    let ended = done_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(ended.sent, 11);
+    assert_eq!(ended.received, 12);
+    assert_eq!(ended.reason, EndReason::Eof);
 
     // Refused connection error kind check.
     let refused = VsockStream::connect_timeout(vsock_addr, Duration::from_millis(200)).unwrap_err();

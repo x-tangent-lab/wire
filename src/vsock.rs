@@ -10,10 +10,10 @@ use std::ptr;
 use std::str::FromStr;
 use std::time::Duration;
 
-use crate::Serving;
 use crate::socket::{self, Keepalive};
 use crate::stream::carried::Carried;
 use crate::stream::{self, Listening, Stream};
+use crate::{Config, Serving};
 
 /// Wildcard CID matching any context ID when binding.
 pub const CID_ANY: u32 = libc::VMADDR_CID_ANY;
@@ -168,6 +168,18 @@ impl AsFd for VsockListener {
     }
 }
 
+impl From<OwnedFd> for VsockListener {
+    fn from(fd: OwnedFd) -> VsockListener {
+        VsockListener { fd }
+    }
+}
+
+impl From<VsockListener> for OwnedFd {
+    fn from(listener: VsockListener) -> OwnedFd {
+        listener.fd
+    }
+}
+
 impl Listening for VsockListener {
     type Client = VsockStream;
 
@@ -260,6 +272,14 @@ impl VsockStream {
         socket::set_timeout(self.fd.as_fd(), libc::SO_RCVTIMEO, dur)
     }
 
+    /// Creates a new independently owned handle to the underlying vsock
+    /// socket.
+    pub fn try_clone(&self) -> io::Result<VsockStream> {
+        Ok(VsockStream {
+            fd: socket::dup_cloexec(self.fd.as_fd())?,
+        })
+    }
+
     /// Sets the write timeout (`SO_SNDTIMEO`) on this stream.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         socket::set_timeout(self.fd.as_fd(), libc::SO_SNDTIMEO, dur)
@@ -269,6 +289,18 @@ impl VsockStream {
 impl AsFd for VsockStream {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+}
+
+impl From<OwnedFd> for VsockStream {
+    fn from(fd: OwnedFd) -> VsockStream {
+        VsockStream { fd }
+    }
+}
+
+impl From<VsockStream> for OwnedFd {
+    fn from(stream: VsockStream) -> OwnedFd {
+        stream.fd
     }
 }
 
@@ -334,15 +366,14 @@ impl Carried for VsockStream {
 /// function decides what to do with.
 pub type Connection = stream::Connection<VsockStream>;
 
-/// Serves `listener` on an `epoll` loop: gives each connection it accepts
-/// to `each`, on a cached worker thread.
+/// Serves `listener` on an `epoll` loop configured by `config`: gives each
+/// connection it accepts to `each`, on a cached worker thread.
 pub fn serve(
     listener: VsockListener,
-    max_connections: usize,
-    idle: Option<Duration>,
+    config: Config,
     each: impl Fn(Connection) + Send + Sync + 'static,
 ) -> io::Result<Serving> {
-    stream::serve(listener, max_connections, idle, each)
+    stream::serve(listener, config, each)
 }
 
 fn raw_vm(addr: Addr) -> libc::sockaddr_vm {

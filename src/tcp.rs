@@ -5,8 +5,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
-pub use crate::socket::Keepalive;
-use crate::{Serving, socket, stream};
+use crate::{Config, Serving, socket, stream};
 
 /// A connection that the listening socket accepted, which the caller's
 /// function decides what to do with.
@@ -27,22 +26,16 @@ pub fn connect_from(
     socket::connect_tcp_from(source, target, timeout)
 }
 
-/// Serves `listener` on an `epoll` loop: gives each connection it accepts
-/// to `each`, on a cached worker thread.
+/// Serves `listener` on an `epoll` loop configured by `config`: gives each
+/// connection it accepts to `each`, on a cached worker thread.
 ///
 /// The listening socket may be in any network. No more than
-/// `max_connections` are served at the same time: a client that comes while
-/// that many are open waits until one of them has ended.
-///
-/// With `idle`, a connection that is joined ends once neither side has sent
-/// anything for that long: one whose other end is gone without a word does
-/// not stay for ever. Without it, a connection may be quiet for as long as
-/// it likes.
+/// `config.max_connections` are served at the same time: a client that comes
+/// while that many are open waits until one of them has ended.
 pub fn serve(
     listener: TcpListener,
-    max_connections: usize,
-    idle: Option<Duration>,
+    config: Config,
     each: impl Fn(Connection) + Send + Sync + 'static,
 ) -> io::Result<Serving> {
-    stream::serve(listener, max_connections, idle, each)
+    stream::serve(listener, config, each)
 }

@@ -1,7 +1,7 @@
 //! Release-mode end-to-end speed and resource benchmarks.
 //!
 //! Run with:
-//! `cargo test --release --test bench -- --ignored --nocapture --test-threads=1`
+//! `cargo test --release --all-features --test bench -- --ignored --nocapture --test-threads=1`
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wire::{tcp, udp, unix, vsock};
+use wire::{Config, tcp, udp, unix, vsock};
 
 fn rss_kib(pid: &str) -> u64 {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
@@ -75,7 +75,7 @@ fn bench_tcp_bulk_throughput() {
     let bytes_single: u64 = 1024 * 1024 * 1024;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let serving = tcp::serve(listener, 64, None, move |conn| {
+    let serving = tcp::serve(listener, Config::new().max_connections(64), move |conn| {
         if let Ok(dest) = TcpStream::connect(sink) {
             conn.join(dest);
         }
@@ -114,7 +114,7 @@ fn bench_tcp_bulk_throughput() {
     }
     for l in listeners {
         servings.push(
-            tcp::serve(l, 64, None, move |conn| {
+            tcp::serve(l, Config::new().max_connections(64), move |conn| {
                 if let Ok(dest) = TcpStream::connect(sink) {
                     conn.join(dest);
                 }
@@ -169,7 +169,7 @@ fn bench_unix_and_vsock_throughput() {
     let sock_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("bench-unix.sock");
     let _ = fs::remove_file(&sock_path);
     let ulistener = UnixListener::bind(&sock_path).unwrap();
-    let userving = unix::serve(ulistener, 16, None, move |conn| {
+    let userving = unix::serve(ulistener, Config::new().max_connections(16), move |conn| {
         if let Ok(dest) = TcpStream::connect(sink) {
             conn.join(dest);
         }
@@ -202,7 +202,7 @@ fn bench_unix_and_vsock_throughput() {
         vsock::VsockListener::bind(vsock::Addr::new(vsock::CID_LOCAL, vsock::PORT_ANY))
     {
         let vaddr = vlistener.local_addr().unwrap();
-        let vserving = vsock::serve(vlistener, 16, None, move |conn| {
+        let vserving = vsock::serve(vlistener, Config::new().max_connections(16), move |conn| {
             if let Ok(dest) = TcpStream::connect(sink) {
                 conn.join(dest);
             }
@@ -260,7 +260,7 @@ fn bench_connection_churn() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let serving = tcp::serve(listener, 256, None, move |conn| {
+    let serving = tcp::serve(listener, Config::new().max_connections(256), move |conn| {
         if let Ok(dest) = TcpStream::connect(to) {
             conn.join(dest);
         }
@@ -321,13 +321,19 @@ fn bench_udp_burst_pps() {
 
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
-    let serving = udp::serve(socket, 256, Duration::from_secs(10), move |conn| {
-        if let Ok(dest) = UdpSocket::bind("127.0.0.1:0")
-            && dest.connect(to).is_ok()
-        {
-            conn.join(dest);
-        }
-    })
+    let serving = udp::serve(
+        socket,
+        Config::new()
+            .max_connections(256)
+            .idle(Duration::from_secs(10)),
+        move |conn| {
+            if let Ok(dest) = UdpSocket::bind("127.0.0.1:0")
+                && dest.connect(to).is_ok()
+            {
+                conn.join(dest);
+            }
+        },
+    )
     .unwrap();
 
     let senders = 8usize;
@@ -450,19 +456,24 @@ fn bench_high_fanout_footprint() {
 
     let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_addr = tcp_listener.local_addr().unwrap();
-    let tcp_serving = tcp::serve(tcp_listener, tcp_n + 64, None, move |conn| {
-        if let Ok(dest) = TcpStream::connect(tcp_to) {
-            conn.join(dest);
-        }
-    })
+    let tcp_serving = tcp::serve(
+        tcp_listener,
+        Config::new().max_connections(tcp_n + 64),
+        move |conn| {
+            if let Ok(dest) = TcpStream::connect(tcp_to) {
+                conn.join(dest);
+            }
+        },
+    )
     .unwrap();
 
     let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp_addr = udp_socket.local_addr().unwrap();
     let udp_serving = udp::serve(
         udp_socket,
-        udp_n + 64,
-        Duration::from_secs(60),
+        Config::new()
+            .max_connections(udp_n + 64)
+            .idle(Duration::from_secs(60)),
         move |conn| {
             if let Ok(dest) = UdpSocket::bind("127.0.0.1:0")
                 && dest.connect(udp_to).is_ok()

@@ -12,11 +12,14 @@ pub mod unix;
 pub mod vsock;
 mod workers;
 
-pub use crate::bridge::{Bridge, Pair};
+pub use crate::bridge::{Bridge, JoinError, JoinErrorKind, Pair};
+pub use crate::socket::Keepalive;
 pub use crate::stream::{Connection, Stream};
 
+use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -25,12 +28,151 @@ use std::time::{Duration, Instant};
 use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::Errno;
 
-/// Callback invoked once a joined connection has ended, with the bytes sent
-/// to the destination and the bytes received back.
-pub(crate) type OnEnd = Box<dyn FnOnce(u64, u64) + Send + 'static>;
+/// Callback invoked once a joined connection has ended.
+pub(crate) type OnEnd = Box<dyn FnOnce(Ended) + Send + 'static>;
+
+/// Optional server-level hook invoked on non-fatal operational events.
+pub(crate) type EventHook = Arc<dyn Fn(Event) + Send + Sync + 'static>;
+
+/// Invokes a caller's `on_end` callback, swallowing any panic so a buggy
+/// callback cannot terminate the `epoll` loop.
+pub(crate) fn invoke_on_end(on_end: Option<OnEnd>, summary: Ended) {
+    if let Some(f) = on_end {
+        let _ = panic::catch_unwind(AssertUnwindSafe(move || f(summary)));
+    }
+}
+
+/// Emits an operational [`Event`] to `hook`, swallowing any panic.
+pub(crate) fn emit_event(hook: Option<&EventHook>, event: Event) {
+    if let Some(f) = hook {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| f(event)));
+    }
+}
+
+/// Non-fatal operational event emitted to [`Config::on_event`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Event {
+    /// Transient error accepting a stream or receiving from a UDP socket. The
+    /// loop pauses briefly before retrying.
+    AcceptError(io::Error),
+    /// A datagram from a new UDP sender was dropped because `max_connections`
+    /// was already reached.
+    Full,
+    /// The operating system refused to spawn a worker thread for a new
+    /// connection.
+    WorkerSpawnFailed(io::Error),
+    /// The caller's decision function panicked for `connection`. Its slot was
+    /// recovered cleanly.
+    DecisionPanicked {
+        /// Connection number assigned before the panic.
+        connection: u64,
+    },
+}
+
+/// Why a joined connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EndReason {
+    /// Both sides closed cleanly (streams).
+    Eof,
+    /// Neither side transferred bytes for the connection's idle timeout.
+    Idle,
+    /// The connection reached its `max_duration` hard lifetime ceiling.
+    MaxDuration,
+    /// The connection reached its `max_bytes` cumulative byte cap.
+    MaxBytes,
+    /// A socket reported an I/O error or abrupt reset.
+    Broken,
+    /// Closed explicitly via [`Serving::close`] or [`Bridge::close`].
+    Closed,
+    /// Ended because the server or bridge was dropped or its drain timeout
+    /// elapsed.
+    Stopped,
+}
+
+/// Summary passed to `on_end` once a joined connection ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Ended {
+    /// Bytes carried toward the destination (`a` -> `b` on a [`Bridge`]).
+    pub sent: u64,
+    /// Bytes carried back from the destination (`b` -> `a` on a [`Bridge`]).
+    pub received: u64,
+    /// Elapsed time from join until the connection ended.
+    pub duration: Duration,
+    /// Why the connection ended.
+    pub reason: EndReason,
+}
+
+/// Configuration for [`tcp::serve`], [`unix::serve`], [`vsock::serve`],
+/// [`udp::serve`], and [`Bridge::new`].
+#[derive(Clone)]
+pub struct Config {
+    pub(crate) max_connections: usize,
+    pub(crate) idle: Option<Duration>,
+    pub(crate) on_event: Option<EventHook>,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config::new()
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("max_connections", &self.max_connections)
+            .field("idle", &self.idle)
+            .field("has_on_event", &self.on_event.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    /// Creates default configuration (`max_connections = 1024`,
+    /// transport-default quiet time: none for streams and [`Bridge`], 2
+    /// minutes for UDP per RFC 4787).
+    pub fn new() -> Config {
+        Config {
+            max_connections: 1024,
+            idle: None,
+            on_event: None,
+        }
+    }
+
+    /// Sets the maximum number of connections carried at the same time.
+    pub fn max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections;
+        self
+    }
+
+    /// Sets the default quiet timeout for joined connections.
+    ///
+    /// For streams and [`Bridge`], omitting this allows quiet connections to
+    /// remain open indefinitely. For UDP, omitting this defaults to 2 minutes
+    /// (RFC 4787).
+    pub fn idle(mut self, idle: Duration) -> Self {
+        self.idle = Some(idle);
+        self
+    }
+
+    /// Registers an optional hook notified on non-fatal operational events
+    /// (transient accept/receive errors, UDP drops at capacity, worker spawn
+    /// failures, and decision-closure panics).
+    ///
+    /// The hook may run on the serving loop thread or a worker thread, so it
+    /// should stay brief and non-blocking.
+    pub fn on_event(mut self, f: impl Fn(Event) + Send + Sync + 'static) -> Self {
+        self.on_event = Some(Arc::new(f));
+        self
+    }
+}
 
 /// Point-in-time counters for a [`Serving`] or [`Bridge`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Stats {
     /// Connections currently active (pre-join or joined).
     pub active: usize,
@@ -128,6 +270,13 @@ impl Serving {
         self.counters.snapshot()
     }
 
+    /// Requests immediate closure of active connection `number` (pre-join or
+    /// joined), invoking its `on_end` callback with [`EndReason::Closed`] if
+    /// joined. Non-blocking and a no-op if `number` has already ended.
+    pub fn close(&self, number: u64) {
+        self.wake.request_close(number);
+    }
+
     /// Stops accepting new connections immediately, lets active connections
     /// finish up to `timeout` (or indefinitely when `None`), force-closes
     /// any remaining connections after `timeout`, waits for all workers and
@@ -156,12 +305,14 @@ const MODE_RUNNING: u8 = 0;
 const MODE_DRAINING: u8 = 1;
 const MODE_STOPPED: u8 = 2;
 
-/// Wakes an `epoll` loop for queued work, graceful drain, or immediate stop.
+/// Wakes an `epoll` loop for queued work, single-connection closes, graceful
+/// drain, or immediate stop.
 #[derive(Debug)]
 pub(crate) struct Wake {
     fd: OwnedFd,
     mode: AtomicU8,
     drain_deadline: Mutex<Option<Instant>>,
+    close_ids: Mutex<Vec<u64>>,
 }
 
 impl Wake {
@@ -171,6 +322,7 @@ impl Wake {
             fd,
             mode: AtomicU8::new(MODE_RUNNING),
             drain_deadline: Mutex::new(None),
+            close_ids: Mutex::new(Vec::new()),
         })
     }
 
@@ -184,6 +336,24 @@ impl Wake {
                 Err(_) => return,
             }
         }
+    }
+
+    /// Enqueues a single-connection close request and wakes the loop.
+    pub(crate) fn request_close(&self, id: u64) {
+        self.close_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(id);
+        self.notify();
+    }
+
+    /// Drains all pending single-connection close requests into `out`.
+    pub(crate) fn drain_closes(&self, out: &mut Vec<u64>) {
+        let mut queue = self
+            .close_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        out.extend(queue.drain(..));
     }
 
     /// Requests graceful drain until `deadline` (or until all active work

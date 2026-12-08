@@ -23,6 +23,7 @@ use crate::idle;
 /// (crashed hosts or dropped NAT entries) without closing healthy quiet
 /// connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Keepalive {
     /// How long a TCP connection may be quiet before the first probe is sent
     /// (`TCP_KEEPIDLE`, rounded up to at least 1 second).
@@ -35,16 +36,23 @@ pub struct Keepalive {
 }
 
 impl Keepalive {
+    /// Builds keepalive parameters from explicit `idle`, `interval`, and probe
+    /// `count` (clamping `idle` and `interval` to at least 1 second, and
+    /// `count` to at least 1).
+    pub fn new(idle: Duration, interval: Duration, count: u32) -> Keepalive {
+        Keepalive {
+            idle: idle.max(Duration::from_secs(1)),
+            interval: interval.max(Duration::from_secs(1)),
+            count: count.max(1),
+        }
+    }
+
     /// Builds keepalive parameters from an idle time, sending 3 probes spaced
     /// at one-third of `idle` (at least 1 second apart).
     pub fn from_idle(idle: Duration) -> Keepalive {
         let idle = idle.max(Duration::from_secs(1));
         let interval = (idle / 3).max(Duration::from_secs(1));
-        Keepalive {
-            idle,
-            interval,
-            count: 3,
-        }
+        Keepalive::new(idle, interval, 3)
     }
 }
 
@@ -181,6 +189,18 @@ pub(crate) fn connect_nonblocking(
         return Err(io::Error::from_raw_os_error(so_error));
     }
     Ok(())
+}
+
+/// Duplicates a file descriptor with `FD_CLOEXEC` set atomically.
+pub(crate) fn dup_cloexec(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    // SAFETY: `F_DUPFD_CLOEXEC` takes a minimum fd number (`0`) and returns a
+    // new owned descriptor or `-1`.
+    let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup` is a freshly duplicated valid owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
 
 /// Sets or clears `O_NONBLOCK` on a file descriptor.

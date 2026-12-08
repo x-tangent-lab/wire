@@ -9,7 +9,7 @@ This describes the crate on 7 December 2026.
 - It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the datagrams of UDP, plus standalone bridging of already-open stream pairs via `Bridge`.
 - It has the same notions for all of them: a connection, a synchronous decision function of the caller, a concurrency limit, per-connection transport controls (`idle`, `max_duration`, `max_bytes`, `keepalive`), live atomic counters (`Stats`), graceful draining (`drain`), and immediate stop on `Drop`.
 - It serves a socket that it is given, in whatever network that socket lives, on an `epoll` loop of its own.
-- It is a library, and a command that does the plain case from configuration files, environment variables, and CLI arguments via `clic` 1.1.
+- It is a library, and an optional command (`--features command`) that does the plain case from configuration files, environment variables, and CLI arguments via `clic` 1.2.
 - It does not open the other connection or decide where it leads in the library. The caller's function does.
 - It does not parse protocols, terminate TLS, or rewrite what a connection carries.
 - It does not carry what is none of these, such as Unix datagram sockets.
@@ -20,28 +20,30 @@ This describes the crate on 7 December 2026.
 
 ### Serving a socket & `Bridge`
 
-- The caller opens the socket and gives it: `TcpListener`, `UnixListener`, `vsock::VsockListener`, or `UdpSocket` (optionally bound with `SO_REUSEPORT` via `tcp::bind_reuseport` / `udp::bind_reuseport`), or creates a listener-less `Bridge`.
+- The caller opens the socket and gives it with a `Config` (`max_connections`, optional `idle`, optional `on_event` hook): `TcpListener`, `UnixListener`, `vsock::VsockListener`, or `UdpSocket` (optionally bound with `SO_REUSEPORT` via `tcp::bind_reuseport` / `udp::bind_reuseport`), or creates a listener-less `Bridge::new(Config)`.
 - Serving starts one `epoll` loop thread owning the socket and all joined connections, and returns a `Serving` handle at once.
-- Every watched socket is non-blocking; an `eventfd` wakes the loop for queued handoffs, graceful drain, and immediate stop.
-- Each new connection runs the caller's synchronous decision function on an auto-scaling cached worker pool (`src/workers.rs`). Warm threads are reused under traffic, scaled up on demand without head-of-line blocking, and retired after 5 seconds idle.
-- `Serving::stats()` and `Bridge::stats()` return live atomic snapshots (`active`, `accepted`, `joined`, `sent`, `received`).
-- `Serving::drain(timeout)` and `Bridge::drain(timeout)` stop admitting new connections/pairs immediately (for streams, closing the listener at once; for UDP, refusing unknown senders while letting existing sessions finish), wait for active connections to finish up to `timeout` (or indefinitely when `None`), force-close stragglers once `timeout` elapses, wait for all workers and `on_end` callbacks, and return final `Stats`.
-- Dropping `Serving` or `Bridge` stops immediately, shutting down every connection, unblocking pre-join reads, joining all workers, and running every `on_end` before `Drop` returns.
+- Every watched socket is non-blocking; an `eventfd` wakes the loop for queued handoffs, single-connection closes, graceful drain, and immediate stop.
+- Each new connection runs the caller's synchronous decision function on an auto-scaling cached worker pool (`src/workers.rs`). Warm threads are reused under traffic, scaled up on demand without head-of-line blocking, catch panics (emitting `Event::DecisionPanicked` while recovering the slot and keeping the worker warm), and retire after 5 seconds idle.
+- `Serving::stats()` and `Bridge::stats()` return live `#[non_exhaustive]` atomic snapshots (`active`, `accepted`, `joined`, `sent`, `received`).
+- `Serving::close(number)` and `Bridge::close(number)` non-blockingly evict a single active connection (pre-join or joined), invoking `on_end` with `EndReason::Closed` if joined.
+- `on_end` receives a `#[non_exhaustive]` `Ended` summary (`sent`, `received`, `duration`, `reason: EndReason`) and is panic-isolated so a callback panic cannot terminate the `epoll` loop.
+- `Serving::drain(timeout)` and `Bridge::drain(timeout)` stop admitting new connections/pairs immediately (for streams, closing the listener at once; for UDP, refusing unknown senders while letting existing sessions finish), wait for active connections to finish up to `timeout` (or indefinitely when `None`), force-close stragglers with `EndReason::Stopped` once `timeout` elapses, wait for all workers and `on_end` callbacks, and return final `Stats`.
+- Dropping `Serving` or `Bridge` stops immediately, shutting down every connection with `EndReason::Stopped`, unblocking pre-join reads, joining all workers, and running every `on_end` before `Drop` returns.
 
 ### Stream connections (`tcp`, `unix`, `vsock`, `Bridge`)
 
 - Before joining, an accepted stream is blocking so the decision function can inspect addresses, read a protocol handshake/header, and reply.
-- `prepend` attaches already-read bytes to send to the destination first before unread bytes follow.
-- Per-connection controls: `idle(Option<Duration>)` overrides the server's quiet time, `max_duration(Duration)` sets a hard lifetime ceiling even while traffic flows, `max_bytes(u64)` caps cumulative bytes across both directions, and `keepalive(tcp::Keepalive)` enables `SO_KEEPALIVE` / `TCP_KEEPIDLE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT` on any TCP end of the pair.
+- `prepend` attaches already-read bytes to send to the destination first before unread bytes follow; `prepend_to_client` (and `Pair::prepend_to_a`) attaches bytes to send non-blockingly back to the client first.
+- Per-connection controls: `idle(Option<Duration>)` overrides the server's quiet time, `max_duration(Duration)` sets a hard lifetime ceiling even while traffic flows, `max_bytes(u64)` caps cumulative bytes across both directions, and `keepalive(Keepalive)` enables `SO_KEEPALIVE` / `TCP_KEEPIDLE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT` on any TCP end of the pair.
 - Joining clears pre-join read/write timeouts, sets `TCP_NODELAY` on TCP sockets, applies optional keepalive, switches both ends to non-blocking mode, and hands the pair to the shared `PairPool` (`src/bridge.rs`).
 - Bytes transfer via Linux `splice(2)` through one reusable non-blocking pipe per `epoll` loop (zero userspace copies on the normal path), spilling unwritten remainders into a per-direction pending buffer on backpressure and falling back to `read`/`write` if the kernel rejects `splice`.
 - `max_bytes` caps each splice/write chunk to the remaining budget so cumulative bytes never exceed the limit.
 - Half-close propagates cleanly (`Shutdown::Write` on EOF); sockets with no wanted `IN`/`OUT` events are removed from `epoll` so half-closed sockets never spin on `EPOLLHUP`.
-- `Bridge::pair(a, b)` / `Bridge::join(a, b)` wire any two already-open `Stream`s without a listener, returning `Ok(number)` on handoff or `Err((a, b))` without closing the streams if the bridge is full, draining, or stopped.
+- `Bridge::pair(a, b)` / `Bridge::join(a, b)` wire any two already-open `Stream`s without a listener, returning `Ok(number)` on handoff or `Err(JoinError<A, B>)` (carrying `JoinErrorKind::Full` or `Closed` plus both untouched streams via `into_streams()`).
 
 ### Linux `AF_VSOCK` (`vsock`)
 
-- Pure-`libc` `Addr { cid, port }` (with `CID_ANY`, `CID_HYPERVISOR`, `CID_LOCAL`, `CID_HOST`, `PORT_ANY`, `Display` as `vsock://<cid>:<port>`, and `FromStr`), `VsockListener`, and `VsockStream` implementing `Stream`.
+- Pure-`libc` `Addr { cid, port }` (with `CID_ANY`, `CID_HYPERVISOR`, `CID_LOCAL`, `CID_HOST`, `PORT_ANY`, `Display` as `vsock://<cid>:<port>`, and `FromStr`), `VsockListener`, and `VsockStream` implementing `Stream`, `AsFd`, `From<OwnedFd>`, `Into<OwnedFd>`, and `VsockStream::try_clone`.
 - Joins seamlessly with `TcpStream`, `UnixStream`, or another `VsockStream` using the exact same `epoll` + `splice(2)` engine.
 
 ### UDP (`udp`)
@@ -55,23 +57,25 @@ This describes the crate on 7 December 2026.
 
 ## The library
 
-- `tcp::{serve, bind_reuseport, connect_from, Connection, Keepalive}`
+- `tcp::{serve, bind_reuseport, connect_from, Connection}`
 - `unix::{serve, Connection}`
 - `vsock::{serve, Addr, ParseAddrError, VsockListener, VsockStream, Connection, CID_ANY, CID_HYPERVISOR, CID_LOCAL, CID_HOST, PORT_ANY}`
 - `udp::{serve, bind_reuseport, connect_from, Connection}`
-- Root exports: `Serving`, `Stats`, `Bridge`, `Pair`, `Connection`, `Stream`.
-- Feature `command` (default on) builds the `wire` binary using `clic` 1.1 (zero-`serde`) and `humantime`. Without it, the crate depends on `libc` and `rustix` alone.
+- Root exports: `Config`, `Event`, `Serving`, `Stats`, `Ended`, `EndReason`, `Keepalive`, `Bridge`, `Pair`, `JoinError`, `JoinErrorKind`, `Connection`, `Stream`.
+- Default build (`default = []`) is library-only, depending on `libc` and `rustix` alone. Optional feature `command` builds the `wire` binary using `clic` 1.2 (zero-`serde`) and `humantime`.
 
 ## The command
 
-Root command driven by `clic` 1.1 (`#[derive(Clic)]`, `overrides = "both"`).
+Root command driven by `clic` 1.2 (`#[derive(Clic)]`, `overrides = "both"`).
 
-**Global options**
+**Global options & CLI shortcuts**
 
 - `-q`, `--quiet`: suppress normal stdout output (`clic::Verbosity`).
 - `--format text|json`: plain text lines (default) or NDJSON events (`clic::Format`).
-- `--drain <duration>`: on `SIGINT`/`SIGTERM`, gracefully drain all forwards concurrently for up to `<duration>` before force-closing.
+- `-d`, `--drain <duration>`: on `SIGINT`/`SIGTERM`, gracefully drain all forwards concurrently for up to `<duration>` before force-closing.
 - `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `add`, `drop`, `list`, and `stats` commands (also allows starting with zero initial forwards).
+- Single-forward shortcuts via `#[clic(remap(...))]` (`forwards.default.*`): `-l`/`--listen`, `-t`/`--to`, `-p`/`--protocol`, `-w`/`--workers`, `--max-connections`, `--connect-limit`, `--idle`, `--max-duration`, `--max-bytes`, `--keepalive`, `--source`, `--mode`.
+- Named-forward prefix shortcut (`forwards.*` → `f.*`): `--f.<name>.<key>=<val>` / `f.<name>.<key>=<val>` (non-exclusive; `forwards.<name>.<key>` also works).
 - Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (`.toml` or `.json`, repeatable), `--unset <path>`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`.
 
 **Live reload (`SIGHUP`) & control socket**
@@ -105,23 +109,25 @@ Root command driven by `clic` 1.1 (`#[derive(Clic)]`, `overrides = "both"`).
 
 ## Files
 
-- `src/lib.rs`: crate root (`#![doc = include_str!("../README.md")]`), `Serving`, `Stats`, `Counters`, `Wake`, `OnEnd`, public re-exports.
+- `src/lib.rs`: crate root (`#![doc = include_str!("../README.md")]`), `Config`, `Event`, `Serving`, `Stats`, `Ended`, `EndReason`, `Counters`, `Wake`, `OnEnd`, public re-exports.
 - `src/idle.rs`: shared lazy-repush min-heap (`Deadlines`) tracking per-connection `(idle, max_duration)` expirations and `epoll` timeouts.
-- `src/workers.rs`: auto-scaling, idle-expiring cached thread pool for callers' synchronous decision functions.
+- `src/workers.rs`: auto-scaling, idle-expiring cached thread pool for callers' synchronous decision functions with panic recovery and `Event` reporting.
 - `src/copy.rs`: shared-pipe `splice(2)` transfer engine with backpressure spill buffers, `read`/`write` fallback, and exact `max_bytes` capping.
-- `src/socket.rs`: Linux socket helpers (`Keepalive`, `SO_REUSEPORT` bind, outbound `source` bind + timed non-blocking connect, shared `sockaddr` conversions).
-- `src/bridge.rs`: shared `epoll` + `splice(2)` `PairPool` and public standalone `Bridge` / `Pair`.
+- `src/socket.rs`: Linux socket helpers (`Keepalive`, `SO_REUSEPORT` bind, outbound `source` bind + timed non-blocking connect, `dup_cloexec`, shared `sockaddr` conversions).
+- `src/bridge.rs`: shared `epoll` + `splice(2)` `PairPool` and public standalone `Bridge` / `Pair` / `JoinError` / `JoinErrorKind`.
 - `src/stream.rs`: single-`epoll` stream server shared by TCP, Unix, and vsock, delegating joined pairs to `PairPool`.
-- `src/tcp.rs`: TCP facade (`Connection`, `Keepalive`, `bind_reuseport`, `connect_from`, `serve`).
+- `src/tcp.rs`: TCP facade (`Connection`, `bind_reuseport`, `connect_from`, `serve`).
 - `src/unix.rs`: Unix stream socket facade (`Connection`, `serve`).
-- `src/vsock.rs`: pure-`libc` Linux `AF_VSOCK` `Addr`, `VsockListener`, `VsockStream`, `Connection`, and `serve`.
+- `src/vsock.rs`: pure-`libc` Linux `AF_VSOCK` `Addr`, `VsockListener`, `VsockStream` (`OwnedFd` interop, `try_clone`), `Connection`, and `serve`.
 - `src/datagram.rs`: pre-allocated `recvmmsg(2)` ingress batch receiver and zero-copy `recvmmsg(2)`/`sendmmsg(2)` reply slab with `IP_PKTINFO`/`IPV6_RECVPKTINFO`.
-- `src/udp.rs`: single-`epoll` UDP server with `recvmmsg`/`sendmmsg` batching, per-connection limits, `stats`, `drain`, `bind_reuseport`, and `connect_from`.
-- `src/main.rs`: `wire` CLI via `clic` 1.1 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
-- `src/control.rs`: CLI-only owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
+- `src/udp.rs`: single-`epoll` UDP server with `recvmmsg`/`sendmmsg` batching, per-connection limits, `stats`, `close`, `drain`, `bind_reuseport`, and `connect_from`.
+- `src/main.rs`: `wire` CLI via `clic` 1.2 (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
+- `src/control.rs`: CLI-only non-blocking multiplexed owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
 - `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `trial/mod.rs`.
 
 ## Decisions
+
+- **`1.0.0` SemVer API freeze, optional CLI feature, and `clic` 1.2 shortened flags.** On 7 December 2026 the owner approved freezing `wire` `1.0.0` with `Config` builders across all `serve`/`Bridge::new` entrypoints, `#[non_exhaustive]` on `Stats`/`Keepalive`/`Ended`/`EndReason`/`Event`/`JoinErrorKind`, `Ended` summaries in `on_end`, server-level `Config::on_event`, single-connection `Serving::close` / `Bridge::close`, symmetric `prepend_to_client` / `Pair::prepend_to_a`, typed `JoinError`, `OwnedFd`/`try_clone` on `vsock` types, making `command` opt-in (`default = []`) so library consumers pull only `libc` + `rustix`, and upgrading `clic` to `v1.2.0` with top-level `-l`/`-t`/`-p`/`-w`/`-d` and `f.*` CLI shortcuts.
 
 - **Unix listener `mode`, UDP `sendmmsg(2)` reply batching, `clic` 1.1, and `v0.2.0`.** On 7 December 2026 the owner approved adding optional octal `mode` (`0000`–`0777`) on CLI Unix listeners (with in-place `SIGHUP` `chmod` and `--control` support), coalesced `recvmmsg(2)`/`sendmmsg(2)` batching on the UDP reply path, upgrading `clic` to `v1.1.0`, and releasing `v0.2.0`.
 

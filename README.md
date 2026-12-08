@@ -8,19 +8,19 @@ It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the
 
 **For all**
 
-- Serve a socket it is given, in whatever network that socket lives, on a single `epoll` loop per served socket and cached worker threads for callers' decision functions.
+- Serve a socket it is given, in whatever network that socket lives, configured via `Config` on a single `epoll` loop per served socket and cached worker threads for callers' decision functions.
 - Give each new connection to a function of the caller, on a worker thread. The function decides: it joins the connection to another one, which it opens — handing both off immediately to the `epoll` loop — or it returns, which ends the connection.
 - Override quiet time (`idle`), set a hard lifetime ceiling (`max_duration`), or cap total cumulative bytes (`max_bytes`) per connection.
-- Report how many bytes a joined connection carried each way, once it has ended, via a completion callback (`on_end`), and query live atomic counters (`stats()`).
-- Serve no more connections at the same time than the caller allows, and scale across CPU cores via `SO_REUSEPORT` (`tcp::bind_reuseport`, `udp::bind_reuseport`).
+- Report a structured `Ended` summary (`sent`, `received`, `duration`, `reason: EndReason`) once a joined connection ends via `on_end`, query live atomic counters (`stats()`), observe non-fatal operational events via `Config::on_event`, and evict individual active connections with `close(number)`.
+- Serve no more connections at the same time than `Config::max_connections` allows, and scale across CPU cores via `SO_REUSEPORT` (`tcp::bind_reuseport`, `udp::bind_reuseport`).
 - Stop immediately on `Drop`, or gracefully drain with `drain(timeout)` (closing listeners / refusing new sessions while letting active connections finish up to `timeout`).
 
 **Streams** (`tcp`, `unix`, `vsock`, `Bridge`)
 
-- A connection is one that the listening socket accepts, of TCP, Unix domain socket, or `AF_VSOCK`. The function can read what it asks for and answer it before joining, and attach already-read bytes with `prepend` so they go to the destination first (enabling protocol sniffers/routers without `wire` knowing any protocol).
-- Any stream kind can be joined to any other: TCP ↔ Unix, TCP ↔ vsock, Unix ↔ vsock, or same-kind.
-- A standalone `Bridge` wires any two already-open `Stream`s directly on its own `epoll` + `splice(2)` loop without owning a listener (for reverse tunnels, `socketpair`s, or custom accept loops).
-- Joined, bytes flow both ways on the `epoll` loop using Linux `splice(2)` through one reusable pipe per loop (zero userspace copies on the normal path), until both sides finish sending, one breaks, or a limit (`idle`, `max_duration`, `max_bytes`) elapses. Optional `tcp::Keepalive` detects silently dead TCP peers.
+- A connection is one that the listening socket accepts, of TCP, Unix domain socket, or `AF_VSOCK`. The function can read what it asks for and answer it before joining, and attach prefix bytes in either direction (`prepend` toward the destination, `prepend_to_client` back to the client) so protocol sniffers and routers stay zero-copy after handoff.
+- Any stream kind can be joined to any other: TCP ↔ Unix, TCP ↔ vsock, Unix ↔ vsock, or same-kind. `VsockListener` and `VsockStream` support `From<OwnedFd>`/`Into<OwnedFd>` (and `VsockStream::try_clone`).
+- A standalone `Bridge` wires any two already-open `Stream`s directly on its own `epoll` + `splice(2)` loop without owning a listener (returning typed `JoinError` with `JoinErrorKind::Full` / `Closed` and both untouched streams if refused).
+- Joined, bytes flow both ways on the `epoll` loop using Linux `splice(2)` through one reusable pipe per loop (zero userspace copies on the normal path), until both sides finish sending, one breaks, or a limit (`idle`, `max_duration`, `max_bytes`) elapses. Optional `Keepalive` detects silently dead TCP peers.
 - A client that comes while as many connections are open as allowed waits.
 
 **UDP** (`udp`)
@@ -45,22 +45,25 @@ Proxies, sandboxes, or anything of a project that uses it. A caller gives it a s
 
 ## The command
 
-The crate is a library, and a command that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI overrides, powered by `clic` 1.1. It listens at each address that the configuration names, and carries each connection to the address named for it, until interrupted (`SIGINT`) or terminated (`SIGTERM`).
+The crate is a library, and an optional command (`--features command`) that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI arguments, powered by `clic` 1.2. It listens at each address that the configuration names, and carries each connection to the address named for it, until interrupted (`SIGINT`) or terminated (`SIGTERM`).
 
 ```text
+wire -l 127.0.0.1:8080 -t 127.0.0.1:9000
+wire -l 127.0.0.1:5353 -t 1.1.1.1:53 -p udp -w 4 --idle 30s
 wire -c forward.toml
-wire -c forward.toml --forwards.web.to=127.0.0.1:9000
-wire forwards.db.listen=127.0.0.1:5432 forwards.db.to=db.example.com:5432
-wire -c forward.toml --format json --drain 5s
+wire -c forward.toml --f.web.to=127.0.0.1:9000
+wire -c forward.toml --format json -d 5s
 wire -c forward.toml --unset forwards.web --print-config
 ```
 
-**Global options**
+**Global options & CLI shortcuts**
 
 - `-q`, `--quiet`: suppress normal stdout event lines.
 - `--format text|json`: print human-readable lines (`text`, default) or NDJSON event objects (`json`).
-- `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and let active connections finish for up to `<duration>` before force-closing them.
-- `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `add`, `drop`, `list`, and `stats` commands (allows starting with zero initial forwards).
+- `-d`, `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and let active connections finish for up to `<duration>` before force-closing them.
+- `--control <path>`: bind an owner-only (`0o600`) non-blocking Unix control socket for live `add`, `drop`, `list`, and `stats` commands (allows starting with zero initial forwards).
+- Single-forward shortcuts (`forwards.default.*`): `-l`/`--listen`, `-t`/`--to`, `-p`/`--protocol`, `-w`/`--workers`, `--max-connections`, `--connect-limit`, `--idle`, `--max-duration`, `--max-bytes`, `--keepalive`, `--source`, `--mode`.
+- Named-forward shorthand: `--f.<name>.<key>=<val>` or `f.<name>.<key>=<val>` (alias for `forwards.<name>.<key>`).
 - Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
 
 **Live reload (`SIGHUP`) & control socket (`--control`)**
@@ -100,7 +103,7 @@ listening on 127.0.0.1:5353/udp
 127.0.0.1:8080 2 unreachable: Connection refused (os error 111)
 ```
 
-**In a build**, the command comes with the feature `command`, which is on by default (depending on `clic` and `humantime`, with no `serde`). Without it, the crate is the library and depends on `libc` and `rustix` alone.
+**In a build**, the default crate is the library alone, depending only on `libc` and `rustix`. Enabling feature `command` (e.g. `cargo build --features command` or `cargo install --features command`) builds the `wire` binary using `clic` 1.2 (zero-`serde`) and `humantime`.
 
 ## Requirements
 
@@ -177,7 +180,7 @@ $ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & web=$!
 $ python3 served.py & socket=$!
 $ python3 shout.py & datagrams=$!
 $ until [ -S served.sock ]; do sleep 0.1; done
-$ wire -c forward.toml forwards.udp.listen=127.0.0.1:8745 forwards.udp.to=127.0.0.1:8747 forwards.udp.protocol=udp > forward.log & forward=$!
+$ wire -c forward.toml f.udp.listen=127.0.0.1:8745 f.udp.to=127.0.0.1:8747 f.udp.protocol=udp > forward.log & forward=$!
 $ until curl -sf -o page.html http://127.0.0.1:8739/; do sleep 0.1; done
 $ grep -c "Directory listing" page.html
 2
@@ -203,7 +206,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use std::time::Duration;
 
-use wire::{tcp, udp};
+use wire::{Config, tcp, udp};
 
 fn main() -> Result<(), Box<dyn Error>> {
     // A web server stands here for a server that greets whoever connects.
@@ -239,27 +242,34 @@ fn main() -> Result<(), Box<dyn Error>> {
     // of them are carried at the same time.
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let web = listener.local_addr()?;
-    let _web = tcp::serve(listener, 16, None, move |connection| {
-        if let Ok(server) = TcpStream::connect(greeter) {
-            connection.join(server);
-        }
-    })?;
+    let _web = tcp::serve(
+        listener,
+        Config::new().max_connections(16),
+        move |connection| {
+            if let Ok(server) = TcpStream::connect(greeter) {
+                connection.join(server);
+            }
+        },
+    )?;
     // A port of TCP whose connections are joined to the Unix socket.
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let socket = listener.local_addr()?;
     let to = path.clone();
-    let _socket = tcp::serve(listener, 16, None, move |connection| {
-        if let Ok(reached) = UnixStream::connect(&to) {
-            connection.join(reached);
-        }
-    })?;
+    let _socket = tcp::serve(
+        listener,
+        Config::new().max_connections(16),
+        move |connection| {
+            if let Ok(reached) = UnixStream::connect(&to) {
+                connection.join(reached);
+            }
+        },
+    )?;
     // A port of UDP. Each of its senders is joined to the server of UDP
-    // through a socket of its own, until it has been quiet for two
-    // minutes. Up to 1024 of them are carried at the same time.
+    // through a socket of its own, with default 2-minute idle timeout (RFC 4787)
+    // and up to 1024 concurrent sessions.
     let listener = UdpSocket::bind("127.0.0.1:0")?;
     let datagrams = listener.local_addr()?;
-    let quiet = Duration::from_secs(120);
-    let _datagrams = udp::serve(listener, 1024, quiet, move |connection| {
+    let _datagrams = udp::serve(listener, Config::default(), move |connection| {
         let toward = UdpSocket::bind("127.0.0.1:0");
         if let Ok(toward) = toward.and_then(|socket| socket.connect(shouter).map(|()| socket)) {
             connection.join(toward);
@@ -318,28 +328,32 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // A client starts with a six-byte header. Connections carrying `hello:`
     // are joined with that prefix passed through untouched, per-connection
-    // limits applied, and byte counts reported via `on_end`. Others close.
+    // limits applied, and an `Ended` summary reported via `on_end`. Others close.
     let (teller, carried) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?;
-    let serving = wire::tcp::serve(listener, 16, None, move |connection| {
-        let mut prefix = [0u8; 6];
-        let mut client = connection.client();
-        if client.read_exact(&mut prefix).is_ok() && &prefix == b"hello:" {
-            if let Ok(server) = TcpStream::connect(served) {
-                let number = connection.number();
-                let teller = teller.clone();
-                connection
-                    .prepend(prefix)
-                    .idle(Some(Duration::from_secs(30)))
-                    .max_bytes(1024)
-                    .on_end(move |sent, received| {
-                        let _ = teller.send((number, (sent, received)));
-                    })
-                    .join(server);
+    let serving = wire::tcp::serve(
+        listener,
+        wire::Config::new().max_connections(16),
+        move |connection| {
+            let mut prefix = [0u8; 6];
+            let mut client = connection.client();
+            if client.read_exact(&mut prefix).is_ok() && &prefix == b"hello:" {
+                if let Ok(server) = TcpStream::connect(served) {
+                    let number = connection.number();
+                    let teller = teller.clone();
+                    connection
+                        .prepend(prefix)
+                        .idle(Some(Duration::from_secs(30)))
+                        .max_bytes(1024)
+                        .on_end(move |ended| {
+                            let _ = teller.send((number, ended.sent, ended.received, ended.reason));
+                        })
+                        .join(server);
+                }
             }
-        }
-    })?;
+        },
+    )?;
 
     // The first client does not send the expected prefix.
     let mut client = TcpStream::connect(port)?;
@@ -354,8 +368,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     client.shutdown(Shutdown::Write)?;
     client.read_to_string(&mut answer)?;
     assert_eq!(answer, "hello:ping");
-    // Connection 2 carried ten bytes each way.
-    assert_eq!(carried.recv()?, (2, (10, 10)));
+    // Connection 2 carried ten bytes each way and ended cleanly at EOF.
+    assert_eq!(carried.recv()?, (2, 10, 10, wire::EndReason::Eof));
 
     // Gracefully drain and inspect final counters.
     let stats = serving.drain(Some(Duration::from_secs(1)));

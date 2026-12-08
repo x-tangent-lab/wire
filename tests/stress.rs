@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wire::{Bridge, tcp, udp};
+use wire::{Bridge, Config, tcp, udp};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -153,22 +153,32 @@ fn o1_threads_under_high_fanout_and_zero_fd_leaks() {
 
     let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_addr = tcp_listener.local_addr().unwrap();
-    let tcp_serving = tcp::serve(tcp_listener, 512, None, move |conn| {
-        if let Ok(dest) = TcpStream::connect(tcp_backend) {
-            conn.join(dest);
-        }
-    })
+    let tcp_serving = tcp::serve(
+        tcp_listener,
+        Config::new().max_connections(512),
+        move |conn| {
+            if let Ok(dest) = TcpStream::connect(tcp_backend) {
+                conn.join(dest);
+            }
+        },
+    )
     .unwrap();
 
     let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp_addr = udp_socket.local_addr().unwrap();
-    let udp_serving = udp::serve(udp_socket, 512, Duration::from_secs(30), move |conn| {
-        if let Ok(dest) = UdpSocket::bind("127.0.0.1:0")
-            && dest.connect(udp_backend).is_ok()
-        {
-            conn.join(dest);
-        }
-    })
+    let udp_serving = udp::serve(
+        udp_socket,
+        Config::new()
+            .max_connections(512)
+            .idle(Duration::from_secs(30)),
+        move |conn| {
+            if let Ok(dest) = UdpSocket::bind("127.0.0.1:0")
+                && dest.connect(udp_backend).is_ok()
+            {
+                conn.join(dest);
+            }
+        },
+    )
     .unwrap();
 
     // Open 150 concurrent TCP connections and 150 concurrent UDP sessions.
@@ -282,12 +292,18 @@ fn rst_storms_during_backpressure_never_corrupt_shared_splice_pipe() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let serving = tcp::serve(listener, 64, Some(Duration::from_secs(3)), move |conn| {
-        if let Ok(dest) = TcpStream::connect(backend_addr) {
-            small_buf(dest.as_raw_fd(), libc::SO_SNDBUF);
-            conn.join(dest);
-        }
-    })
+    let serving = tcp::serve(
+        listener,
+        Config::new()
+            .max_connections(64)
+            .idle(Duration::from_secs(3)),
+        move |conn| {
+            if let Ok(dest) = TcpStream::connect(backend_addr) {
+                small_buf(dest.as_raw_fd(), libc::SO_SNDBUF);
+                conn.join(dest);
+            }
+        },
+    )
     .unwrap();
 
     thread::scope(|scope| {
@@ -358,12 +374,16 @@ fn panicking_decision_functions_never_leak_slots_or_hang() {
     });
     let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_addr = tcp_listener.local_addr().unwrap();
-    let tcp_serving = tcp::serve(tcp_listener, 3, None, move |conn| {
-        if conn.number() % 2 == 1 {
-            panic!("intentional decision panic on tcp {}", conn.number());
-        }
-        conn.join(TcpStream::connect(tcp_to).unwrap());
-    })
+    let tcp_serving = tcp::serve(
+        tcp_listener,
+        Config::new().max_connections(3),
+        move |conn| {
+            if conn.number() % 2 == 1 {
+                panic!("intentional decision panic on tcp {}", conn.number());
+            }
+            conn.join(TcpStream::connect(tcp_to).unwrap());
+        },
+    )
     .unwrap();
 
     let mut successes = 0;
@@ -392,14 +412,20 @@ fn panicking_decision_functions_never_leak_slots_or_hang() {
     });
     let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp_addr = udp_socket.local_addr().unwrap();
-    let udp_serving = udp::serve(udp_socket, 3, Duration::from_millis(80), move |conn| {
-        if conn.first() == b"panic" {
-            panic!("intentional decision panic on udp {}", conn.number());
-        }
-        let dest = UdpSocket::bind("127.0.0.1:0").unwrap();
-        dest.connect(udp_to).unwrap();
-        conn.join(dest);
-    })
+    let udp_serving = udp::serve(
+        udp_socket,
+        Config::new()
+            .max_connections(3)
+            .idle(Duration::from_millis(80)),
+        move |conn| {
+            if conn.first() == b"panic" {
+                panic!("intentional decision panic on udp {}", conn.number());
+            }
+            let dest = UdpSocket::bind("127.0.0.1:0").unwrap();
+            dest.connect(udp_to).unwrap();
+            conn.join(dest);
+        },
+    )
     .unwrap();
 
     // Trigger 10 panicking senders first (far exceeding max_connections = 3).
@@ -437,8 +463,9 @@ fn high_churn_under_long_idle_keeps_exact_counts() {
     let addr = listener.local_addr().unwrap();
     let serving = tcp::serve(
         listener,
-        128,
-        Some(Duration::from_secs(3600)),
+        Config::new()
+            .max_connections(128)
+            .idle(Duration::from_secs(3600)),
         move |conn| {
             if let Ok(dest) = TcpStream::connect(backend) {
                 conn.join(dest);
@@ -489,21 +516,19 @@ fn repeated_drop_and_drain_under_fire_never_hang() {
     for round in 0..10 {
         let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp_addr = tcp_listener.local_addr().unwrap();
-        let tcp_serving = tcp::serve(
-            tcp_listener,
-            32,
-            Some(Duration::from_secs(5)),
-            move |conn| {
-                if let Ok(dest) = TcpStream::connect(tcp_backend) {
-                    conn.join(dest);
-                }
-            },
-        )
+        let cfg = Config::new()
+            .max_connections(32)
+            .idle(Duration::from_secs(5));
+        let tcp_serving = tcp::serve(tcp_listener, cfg.clone(), move |conn| {
+            if let Ok(dest) = TcpStream::connect(tcp_backend) {
+                conn.join(dest);
+            }
+        })
         .unwrap();
 
         let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let udp_addr = udp_socket.local_addr().unwrap();
-        let udp_serving = udp::serve(udp_socket, 32, Duration::from_secs(5), move |conn| {
+        let udp_serving = udp::serve(udp_socket, cfg.clone(), move |conn| {
             if let Ok(dest) = UdpSocket::bind("127.0.0.1:0")
                 && dest.connect(udp_backend).is_ok()
             {
@@ -512,15 +537,15 @@ fn repeated_drop_and_drain_under_fire_never_hang() {
         })
         .unwrap();
 
-        let bridge = Bridge::new(32, Some(Duration::from_secs(5))).unwrap();
+        let bridge = Bridge::new(cfg).unwrap();
         let (b_tx, _b_rx) = mpsc::channel();
         for _ in 0..4 {
             if let Ok((a, b)) = std::os::unix::net::UnixStream::pair() {
                 let b_tx = b_tx.clone();
                 let _ = bridge
                     .pair(a, b)
-                    .on_end(move |s, r| {
-                        let _ = b_tx.send((s, r));
+                    .on_end(move |ended| {
+                        let _ = b_tx.send(ended);
                     })
                     .join();
             }

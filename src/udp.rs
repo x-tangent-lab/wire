@@ -7,7 +7,7 @@
 //! them, and ends when neither side has sent anything for a while, or when
 //! a per-connection lifetime or byte limit is reached.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -24,7 +24,14 @@ use crate::datagram::{self, RecvBatch, ReplyBatch};
 use crate::idle::{self, Deadlines};
 use crate::socket;
 use crate::workers::Workers;
-use crate::{Counters, OnEnd, Serving, Wake};
+use crate::{
+    Config, Counters, EndReason, Ended, Event as WireEvent, EventHook, OnEnd, Serving, Wake,
+    emit_event, invoke_on_end,
+};
+
+/// Default quiet timeout for UDP sessions when [`Config::idle`] is omitted
+/// (RFC 4787 minimum UDP NAT mapping lifetime).
+const DEFAULT_IDLE: Duration = Duration::from_secs(120);
 
 /// How many datagrams of a sender are kept while the caller's function has
 /// not joined its connection yet. The ones that come beyond are lost.
@@ -138,12 +145,11 @@ impl Connection {
     }
 
     /// Registers a function to run once the joined connection has ended,
-    /// with the bytes that went to the destination and the bytes that came
-    /// back.
+    /// receiving an [`Ended`] summary.
     ///
     /// It runs on the serving loop thread, so it should stay brief and
     /// non-blocking. It is not called if the connection is never joined.
-    pub fn on_end(mut self, f: impl FnOnce(u64, u64) + Send + 'static) -> Self {
+    pub fn on_end(mut self, f: impl FnOnce(Ended) + Send + 'static) -> Self {
         self.on_end = Some(Box::new(f));
         self
     }
@@ -174,18 +180,17 @@ impl Drop for Connection {
     }
 }
 
-/// Serves `socket` on an `epoll` loop: gives each new sender's datagrams
-/// to `each`, as one connection, on a cached worker thread.
+/// Serves `socket` on an `epoll` loop configured by `config`: gives each new
+/// sender's datagrams to `each`, as one connection, on a cached worker thread.
 ///
 /// The socket may be in any network. A connection that is joined ends when
-/// neither side has sent anything for `idle` (unless overridden per
-/// connection). No more than `max_connections` are served at the same time:
-/// the datagrams of a sender that finds no room are lost until one of them
-/// has ended.
+/// neither side has sent anything for `config.idle` (defaulting to 2 minutes
+/// per RFC 4787 when omitted, unless overridden per connection). No more than
+/// `config.max_connections` are served at the same time: the datagrams of a
+/// sender that finds no room are lost until one of them has ended.
 pub fn serve(
     socket: UdpSocket,
-    max_connections: usize,
-    idle: Duration,
+    config: Config,
     each: impl Fn(Connection) + Send + Sync + 'static,
 ) -> io::Result<Serving> {
     // A datagram that has gone before it is read must not hold the serving
@@ -195,6 +200,9 @@ pub fn serve(
     let wake = Arc::new(Wake::new()?);
     let epoll = epoll::create(CreateFlags::CLOEXEC)?;
     epoll::add(&epoll, &*wake, EventData::new_u64(WAKE), EventFlags::IN)?;
+    let max_connections = config.max_connections;
+    let default_idle = config.idle.unwrap_or(DEFAULT_IDLE);
+    let on_event = config.on_event;
     let socket_armed = max_connections > 0;
     if socket_armed {
         epoll::add(&epoll, &socket, EventData::new_u64(SOCKET), EventFlags::IN)?;
@@ -204,7 +212,7 @@ pub fn serve(
     let loop_counters = Arc::clone(&counters);
     Serving::spawn(wake, counters, move || {
         let inbox = Arc::new(Inbox::new(Arc::clone(&loop_wake)));
-        let workers = Workers::new(each);
+        let workers = Workers::new(each, on_event.clone());
         let mut engine = Engine {
             epoll,
             socket: Some(socket),
@@ -213,15 +221,17 @@ pub fn serve(
             wake: loop_wake,
             counters: loop_counters,
             max_connections,
-            default_idle: idle,
+            default_idle,
             next_id: 0,
             deadlines: Deadlines::new(),
             by_ends: HashMap::new(),
             sessions: HashMap::new(),
+            closed_pending: HashSet::new(),
             incoming: RecvBatch::new(),
             replies: ReplyBatch::new(),
             inbox,
             workers,
+            on_event,
         };
         engine.run();
     })
@@ -270,7 +280,7 @@ enum ReplyStep {
     Done,
     Retry,
     FlushMore,
-    End,
+    End(EndReason),
 }
 
 struct Session {
@@ -289,6 +299,7 @@ enum State {
         idle: Duration,
         hard_deadline: Option<Instant>,
         max_bytes: Option<u64>,
+        joined_at: Instant,
         last: Instant,
         on_end: Option<OnEnd>,
     },
@@ -307,10 +318,12 @@ struct Engine<F> {
     deadlines: Deadlines,
     by_ends: HashMap<Ends, u64>,
     sessions: HashMap<u64, Session>,
+    closed_pending: HashSet<u64>,
     incoming: RecvBatch,
     replies: ReplyBatch,
     inbox: Arc<Inbox>,
     workers: Workers<Connection, F>,
+    on_event: Option<EventHook>,
 }
 
 impl<F> Engine<F>
@@ -320,12 +333,14 @@ where
     fn run(&mut self) {
         let mut events: Vec<Event> = Vec::with_capacity(EVENT_BATCH);
         let mut commands: Vec<Command> = Vec::new();
+        let mut closes: Vec<u64> = Vec::new();
         while !self.wake.is_stopped() {
             let now = Instant::now();
             self.resume_socket_if_due(now);
             self.expire_deadlines(now);
             if self.wake.is_draining() {
                 self.process_inbox(&mut commands);
+                self.process_closes(&mut closes);
                 if self.sessions.is_empty() {
                     break;
                 }
@@ -351,6 +366,7 @@ where
                             break;
                         }
                         self.process_inbox(&mut commands);
+                        self.process_closes(&mut closes);
                     }
                     SOCKET => {
                         self.flush_replies();
@@ -409,7 +425,8 @@ where
             let count = match self.incoming.receive(socket) {
                 Ok(n) => n,
                 Err(error) if not_now(&error) => break,
-                Err(_) => {
+                Err(error) => {
+                    emit_event(self.on_event.as_ref(), WireEvent::AcceptError(error));
                     if let Some(socket) = self.socket.as_ref()
                         && self.socket_armed
                     {
@@ -465,7 +482,11 @@ where
                     }
                     continue;
                 }
-                if draining || self.sessions.len() >= self.max_connections {
+                if draining {
+                    continue;
+                }
+                if self.sessions.len() >= self.max_connections {
+                    emit_event(self.on_event.as_ref(), WireEvent::Full);
                     continue;
                 }
                 self.next_id += 1;
@@ -490,7 +511,7 @@ where
                         state: State::Pending(vec![first]),
                     },
                 );
-                if self.workers.submit(connection) {
+                if self.workers.submit(id, connection) {
                     self.counters.inc_accepted();
                     self.counters.inc_active();
                 } else {
@@ -500,11 +521,24 @@ where
                 }
             }
             for id in hit_limit.drain(..) {
-                self.finish(id);
+                self.finish(id, EndReason::MaxBytes);
             }
             if count < datagram::BATCH {
                 break;
             }
+        }
+    }
+
+    fn process_closes(&mut self, closes: &mut Vec<u64>) {
+        closes.clear();
+        self.wake.drain_closes(closes);
+        for id in closes.drain(..) {
+            if let Some(session) = self.sessions.get(&id)
+                && matches!(session.state, State::Pending(_))
+            {
+                self.closed_pending.insert(id);
+            }
+            self.finish(id, EndReason::Closed);
         }
     }
 
@@ -514,6 +548,7 @@ where
         for command in commands.drain(..) {
             match command {
                 Command::Closed(id) => {
+                    self.closed_pending.remove(&id);
                     if let Some(session) = self.sessions.remove(&id) {
                         self.by_ends.remove(&session.ends);
                         self.counters.dec_active();
@@ -541,28 +576,52 @@ where
         on_end: Option<OnEnd>,
     ) {
         let Some(session) = self.sessions.get_mut(&id) else {
-            if let Some(f) = on_end {
-                f(0, 0);
-            }
+            let reason = if self.closed_pending.remove(&id) {
+                EndReason::Closed
+            } else {
+                EndReason::Stopped
+            };
+            invoke_on_end(
+                on_end,
+                Ended {
+                    sent: 0,
+                    received: 0,
+                    duration: Duration::ZERO,
+                    reason,
+                },
+            );
             return;
         };
         self.counters.inc_joined();
         let idle = idle_override.unwrap_or(self.default_idle);
-        if max_bytes == Some(0)
-            || max_duration.is_some_and(|d| d.is_zero())
-            || destination.set_nonblocking(true).is_err()
-        {
+        let immediate_reason = if max_bytes == Some(0) {
+            Some(EndReason::MaxBytes)
+        } else if max_duration.is_some_and(|d| d.is_zero()) {
+            Some(EndReason::MaxDuration)
+        } else if destination.set_nonblocking(true).is_err() {
+            Some(EndReason::Broken)
+        } else {
+            None
+        };
+        if let Some(reason) = immediate_reason {
             let ends = session.ends;
             self.sessions.remove(&id);
             self.by_ends.remove(&ends);
             self.counters.dec_active();
-            if let Some(f) = on_end {
-                f(0, 0);
-            }
+            invoke_on_end(
+                on_end,
+                Ended {
+                    sent: 0,
+                    received: 0,
+                    duration: Duration::ZERO,
+                    reason,
+                },
+            );
             return;
         }
         // Flush buffered datagrams right here on the `epoll` thread before
         // accepting live datagrams into `State::Open`, preserving arrival order.
+        let joined_at = Instant::now();
         let mut sent = 0u64;
         let mut capped = false;
         if let State::Pending(kept) = &mut session.state {
@@ -583,13 +642,24 @@ where
             }
         }
         if capped || idle.is_zero() {
+            let reason = if capped {
+                EndReason::MaxBytes
+            } else {
+                EndReason::Idle
+            };
             let ends = session.ends;
             self.sessions.remove(&id);
             self.by_ends.remove(&ends);
             self.counters.dec_active();
-            if let Some(f) = on_end {
-                f(sent, 0);
-            }
+            invoke_on_end(
+                on_end,
+                Ended {
+                    sent,
+                    received: 0,
+                    duration: joined_at.elapsed(),
+                    reason,
+                },
+            );
             return;
         }
         if epoll::add(
@@ -604,13 +674,18 @@ where
             self.sessions.remove(&id);
             self.by_ends.remove(&ends);
             self.counters.dec_active();
-            if let Some(f) = on_end {
-                f(sent, 0);
-            }
+            invoke_on_end(
+                on_end,
+                Ended {
+                    sent,
+                    received: 0,
+                    duration: joined_at.elapsed(),
+                    reason: EndReason::Broken,
+                },
+            );
             return;
         }
-        let now = Instant::now();
-        let hard_deadline = max_duration.and_then(|limit| now.checked_add(limit));
+        let hard_deadline = max_duration.and_then(|limit| joined_at.checked_add(limit));
         session.state = State::Open {
             dest: destination,
             sent,
@@ -618,10 +693,11 @@ where
             idle,
             hard_deadline,
             max_bytes,
-            last: now,
+            joined_at,
+            last: joined_at,
             on_end,
         };
-        if let Some(deadline) = idle::next_deadline(Some(idle), now, hard_deadline) {
+        if let Some(deadline) = idle::next_deadline(Some(idle), joined_at, hard_deadline) {
             self.deadlines.schedule(id, deadline);
         }
     }
@@ -630,7 +706,7 @@ where
         if self.socket.is_none() {
             return;
         }
-        let mut end_session = false;
+        let mut end_reason: Option<EndReason> = None;
         for _ in 0..REPLY_ROUNDS {
             if self.replies.is_full() {
                 self.flush_replies();
@@ -678,7 +754,7 @@ where
                             }
                         }
                         if hit_limit {
-                            ReplyStep::End
+                            ReplyStep::End(EndReason::MaxBytes)
                         } else if self.replies.is_full() {
                             ReplyStep::FlushMore
                         } else {
@@ -688,22 +764,22 @@ where
                     Err(error) if not_now(&error) => ReplyStep::Done,
                     // The network's word on an earlier datagram ends nothing.
                     Err(error) if network_word(&error) => ReplyStep::Retry,
-                    Err(_) => ReplyStep::End,
+                    Err(_) => ReplyStep::End(EndReason::Broken),
                 }
             };
             match outcome {
                 ReplyStep::Done => break,
                 ReplyStep::Retry => continue,
                 ReplyStep::FlushMore => self.flush_replies(),
-                ReplyStep::End => {
-                    end_session = true;
+                ReplyStep::End(reason) => {
+                    end_reason = Some(reason);
                     break;
                 }
             }
         }
-        if end_session {
+        if let Some(reason) = end_reason {
             self.flush_replies();
-            self.finish(id);
+            self.finish(id, reason);
         }
     }
 
@@ -735,12 +811,12 @@ where
             }
         });
         for id in hit_limit {
-            self.finish(id);
+            self.finish(id, EndReason::MaxBytes);
         }
     }
 
     fn expire_deadlines(&mut self, now: Instant) {
-        let mut expired = Vec::new();
+        let mut expired: Vec<(u64, EndReason)> = Vec::new();
         let sessions = &self.sessions;
         self.deadlines.expire(
             now,
@@ -753,14 +829,24 @@ where
                 }) => idle::next_deadline(Some(*idle), *last, *hard_deadline),
                 _ => None,
             },
-            |id| expired.push(id),
+            |id| {
+                let reason = match sessions.get(&id).map(|session| &session.state) {
+                    Some(State::Open { hard_deadline, .. })
+                        if hard_deadline.is_some_and(|d| now >= d) =>
+                    {
+                        EndReason::MaxDuration
+                    }
+                    _ => EndReason::Idle,
+                };
+                expired.push((id, reason));
+            },
         );
-        for id in expired {
-            self.finish(id);
+        for (id, reason) in expired {
+            self.finish(id, reason);
         }
     }
 
-    fn finish(&mut self, id: u64) {
+    fn finish(&mut self, id: u64, reason: EndReason) {
         let Some(session) = self.sessions.remove(&id) else {
             return;
         };
@@ -771,20 +857,29 @@ where
                 dest,
                 sent,
                 received,
+                joined_at,
                 on_end,
                 ..
             } => {
                 let _ = epoll::delete(&self.epoll, &dest);
                 drop(dest);
-                Some((sent, received, on_end))
+                Some((
+                    Ended {
+                        sent,
+                        received,
+                        duration: joined_at.elapsed(),
+                        reason,
+                    },
+                    on_end,
+                ))
             }
             State::Pending(_) => None,
         };
         let sessions = &self.sessions;
         self.deadlines
             .compact(sessions.len(), |id| sessions.contains_key(&id));
-        if let Some((sent, received, Some(f))) = ended {
-            f(sent, received);
+        if let Some((summary, on_end)) = ended {
+            invoke_on_end(on_end, summary);
         }
     }
 
@@ -799,22 +894,34 @@ where
         }
         let ids: Vec<u64> = self.sessions.keys().copied().collect();
         for id in ids {
-            self.finish(id);
+            self.finish(id, EndReason::Stopped);
         }
         self.workers.shutdown();
         commands.clear();
         self.inbox.drain(commands);
         for command in commands.drain(..) {
             if let Command::Join {
+                id,
                 destination,
                 on_end,
                 ..
             } = command
             {
+                let reason = if self.closed_pending.remove(&id) {
+                    EndReason::Closed
+                } else {
+                    EndReason::Stopped
+                };
                 drop(destination);
-                if let Some(f) = on_end {
-                    f(0, 0);
-                }
+                invoke_on_end(
+                    on_end,
+                    Ended {
+                        sent: 0,
+                        received: 0,
+                        duration: Duration::ZERO,
+                        reason,
+                    },
+                );
             }
         }
     }
