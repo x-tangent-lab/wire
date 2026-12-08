@@ -1598,3 +1598,167 @@ fn sighup_preserves_forward_on_occupied_move_and_allows_renames() {
     assert_eq!(status, Some(0), "{stderr}");
     assert!(stderr.contains("reload failed"), "{stderr}");
 }
+
+/// Control `drop ... drain=<dur>` and `-d` shutdown drains never block other
+/// control clients or signals: other clients answer immediately, `SIGTERM`
+/// escalates in-flight drains cleanly, and a second `SIGTERM` aborts `-d`
+/// shutdown early while still emitting `ended` and cleaning up Unix sockets.
+#[test]
+fn drains_never_block_control_clients_or_second_signal_escalation() {
+    use std::io::{BufRead, BufReader};
+    use std::time::{Duration, Instant};
+
+    // Backend that accepts connections, echoes one 4-byte greeting, and holds
+    // them open until the peer closes.
+    let hold_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hold_addr = hold_listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut conn in hold_listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut buf = [0u8; 4];
+                if conn.read_exact(&mut buf).is_ok() {
+                    let _ = conn.write_all(b"HELD");
+                    let _ = conn.read_to_end(&mut Vec::new());
+                }
+            });
+        }
+    });
+
+    // 1. `drop default drain=6s` must not block another client's `list` or `SIGTERM`.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-nonblock-drain");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let ctl_path = folder.join("wire.ctl");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward = trial::start(cmd.args([
+        "-l",
+        "127.0.0.1:0",
+        "-t",
+        &hold_addr.to_string(),
+        "--control",
+        ctl_path.to_str().unwrap(),
+    ]))
+    .unwrap();
+    let listening = forward.line().expect("listening");
+    let listen_addr = listening.strip_prefix("listening on ").unwrap().to_owned();
+    wait_for_path(&ctl_path);
+
+    let mut held = TcpStream::connect(&listen_addr).unwrap();
+    held.write_all(b"hold").unwrap();
+    let mut ack = [0u8; 4];
+    held.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"HELD");
+    assert_eq!(forward.line(), Some(format!("{listen_addr} 1 joined")));
+
+    // Start a 6s drain on control client #1.
+    let ctl_for_drop = ctl_path.clone();
+    let drop_client = thread::spawn(move || {
+        let mut s = UnixStream::connect(&ctl_for_drop).unwrap();
+        let _ = writeln!(s, "drop default drain=6s");
+        let _ = s.flush();
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        line
+    });
+
+    // Wait until the draining listener refuses new connections.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while TcpStream::connect(&listen_addr).is_ok() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Control client #2 gets `list` immediately during the 6s drain.
+    let list_started = Instant::now();
+    let mut ctl2 = UnixStream::connect(&ctl_path).unwrap();
+    ctl2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut r2 = BufReader::new(ctl2.try_clone().unwrap());
+    assert_eq!(ask_control(&mut r2, &mut ctl2, "list"), "ok 0\n");
+    assert!(
+        list_started.elapsed() < Duration::from_millis(500),
+        "list blocked during drain: {:?}",
+        list_started.elapsed()
+    );
+    drop((r2, ctl2));
+
+    // SIGTERM escalates the in-flight 6s drain immediately and exits cleanly.
+    let term_started = Instant::now();
+    forward.terminate();
+    let expected_end = format!("{listen_addr} 1 ended sent 4 received 4");
+    let mut saw_end = false;
+    while let Some(line) = forward.line() {
+        if line == expected_end {
+            saw_end = true;
+            break;
+        }
+    }
+    assert!(saw_end, "expected `{expected_end}` before exit");
+    let (status, stderr) = forward.ended().expect("exits promptly");
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(
+        term_started.elapsed() < Duration::from_secs(2),
+        "SIGTERM waited for 6s control drain: {:?}",
+        term_started.elapsed()
+    );
+    let _ = drop_client.join();
+    drop(held);
+    assert!(!ctl_path.exists());
+
+    // 2. Second SIGTERM aborts a `-d 10s` shutdown drain cleanly and removes Unix socket.
+    let sock_path = folder.join("drain.sock");
+    let mut cmd2 = Command::new(env!("CARGO_BIN_EXE_wire"));
+    let forward2 = trial::start(cmd2.args([
+        "-l",
+        sock_path.to_str().unwrap(),
+        "-t",
+        &hold_addr.to_string(),
+        "-d",
+        "10s",
+    ]))
+    .unwrap();
+    let from_sock = sock_path.display().to_string();
+    assert_eq!(forward2.line(), Some(format!("listening on {from_sock}")));
+
+    let mut held2 = UnixStream::connect(&sock_path).unwrap();
+    held2.write_all(b"hold").unwrap();
+    held2.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"HELD");
+    assert_eq!(forward2.line(), Some(format!("{from_sock} 1 joined")));
+
+    // First SIGTERM enters 10s drain (closes listener, keeps active stream alive).
+    forward2.terminate();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while UnixStream::connect(&sock_path).is_ok() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        UnixStream::connect(&sock_path).is_err(),
+        "draining listener should refuse new connections"
+    );
+
+    // Second SIGTERM escalates immediately, emitting `ended` and unlinking the socket.
+    let second_started = Instant::now();
+    forward2.terminate();
+    let expected_end2 = format!("{from_sock} 1 ended sent 4 received 4");
+    let mut saw_end2 = false;
+    while let Some(line) = forward2.line() {
+        if line == expected_end2 {
+            saw_end2 = true;
+            break;
+        }
+    }
+    assert!(saw_end2, "expected `{expected_end2}` before exit");
+    let (status2, stderr2) = forward2.ended().expect("exits promptly on second SIGTERM");
+    assert_eq!(status2, Some(0), "{stderr2}");
+    assert!(
+        second_started.elapsed() < Duration::from_secs(2),
+        "second SIGTERM did not escalate 10s drain: {:?}",
+        second_started.elapsed()
+    );
+    assert!(
+        !sock_path.exists(),
+        "Unix socket should still be removed on escalated shutdown"
+    );
+    drop(held2);
+}
