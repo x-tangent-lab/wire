@@ -28,10 +28,20 @@ fn start(name: &str, text: &str, args: &[&str]) -> Trial {
 /// first connection sends, and one byte more, so that the two ways carry
 /// different amounts. It listens no more once that is done.
 fn shout_once() -> (SocketAddr, thread::JoinHandle<()>) {
+    use std::os::fd::AsRawFd;
+
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     let serving = thread::spawn(move || {
         let (mut connection, _) = server.accept().unwrap();
+        // Take the listener out of TCP_LISTEN immediately so a sibling test's
+        // concurrent fork/exec cannot keep accepting connections briefly on an
+        // inherited CLOEXEC fd after `drop(server)`.
+        // SAFETY: `server` is a valid listening socket fd owned by this thread.
+        unsafe {
+            libc::shutdown(server.as_raw_fd(), libc::SHUT_RDWR);
+        }
+        drop(server);
         let mut bytes = [0u8; 16];
         let count = connection.read(&mut bytes).unwrap();
         connection
@@ -81,7 +91,11 @@ fn it_says_where_it_listens_and_what_each_connection_carried() {
     serving.join().unwrap();
     let mut client = TcpStream::connect(from).unwrap();
     assert_eq!(client.read(&mut [0u8; 8]).unwrap_or(0), 0);
-    assert!(line().starts_with(&format!("{from} 2 unreachable: ")));
+    let got = line();
+    assert!(
+        got.starts_with(&format!("{from} 2 unreachable: ")),
+        "expected unreachable line, got: {got:?}"
+    );
 }
 
 /// One description names several forwards, of TCP and of UDP, each under a
@@ -532,9 +546,7 @@ fn json_format_quiet_workers_source_limits_and_drain() {
         c.read_exact(&mut b).unwrap();
         c.write_all(b"OK!!").unwrap();
     });
-    let fixed_probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let fixed_addr = fixed_probe.local_addr().unwrap();
-    drop(fixed_probe);
+    let fixed_addr = free_addr();
     let qfile = format!("[forwards.q]\nlisten = \"{fixed_addr}\"\nto = \"{quiet_to}\"\n");
     let qforward = start("quiet", &qfile, &["-q"]);
     let mut client = loop {
@@ -570,10 +582,22 @@ fn tagged_server(tag: &'static str) -> SocketAddr {
     addr
 }
 
-/// Reserves a currently free loopback port for a test.
+/// Reserves a free loopback address on a unique `127.0.1.x` IP so parallel
+/// tests binding `127.0.0.1:0` cannot steal the port before `wire` binds it.
+/// Calls `shutdown(SHUT_RDWR)` before dropping so a sibling test's concurrent
+/// `fork`/`exec` cannot briefly keep the probe listening on an inherited fd.
 fn free_addr() -> SocketAddr {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    probe.local_addr().unwrap()
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static OCTET: AtomicU8 = AtomicU8::new(10);
+    let last = OCTET.fetch_add(1, Ordering::Relaxed);
+    let probe = TcpListener::bind(SocketAddr::from(([127, 0, 1, last], 0))).unwrap();
+    let addr = probe.local_addr().unwrap();
+    // SAFETY: `probe` is a valid listening socket fd owned by this function.
+    unsafe {
+        libc::shutdown(probe.as_raw_fd(), libc::SHUT_RDWR);
+    }
+    addr
 }
 
 /// `SIGHUP` reloads `-c` config files: hot-swaps targets with zero listener
@@ -1313,15 +1337,21 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    // Single-threaded non-blocking echo server so 3,000+ short connections do
-    // not spawn thousands of backend threads.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-stalled-stdout");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let backend_sock = folder.join("backend.sock");
+    let listen_sock1 = folder.join("in1.sock");
+    let listen_sock2 = folder.join("in2.sock");
+
+    // Single-threaded non-blocking Unix echo server so thousands of short
+    // connections consume zero TCP ephemeral ports and zero extra threads.
     let stop_backend = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop_backend);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let backend = listener.local_addr().unwrap();
+    let listener = UnixListener::bind(&backend_sock).unwrap();
     listener.set_nonblocking(true).unwrap();
     let backend_thread = thread::spawn(move || {
-        let mut conns: Vec<(TcpStream, Vec<u8>)> = Vec::new();
+        let mut conns: Vec<(UnixStream, Vec<u8>)> = Vec::new();
         let mut buf = [0u8; 256];
         while !stop_flag.load(Ordering::Relaxed) {
             while let Ok((stream, _)) = listener.accept() {
@@ -1363,9 +1393,13 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
     // 1. Overflow both the kernel pipe (~64 KiB) and the 4096-line queue while
     //    stdout is unread; established and new connections keep flowing, and
     //    draining stdout reveals a `dropped N lines` notice.
-    let listen_addr = free_addr();
     let mut child = Command::new(env!("CARGO_BIN_EXE_wire"))
-        .args(["-l", &listen_addr.to_string(), "-t", &backend.to_string()])
+        .args([
+            "-l",
+            listen_sock1.to_str().unwrap(),
+            "-t",
+            backend_sock.to_str().unwrap(),
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1373,7 +1407,7 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
     let mut stdout = child.stdout.take().unwrap();
 
     let mut steady = loop {
-        match TcpStream::connect(listen_addr) {
+        match UnixStream::connect(&listen_sock1) {
             Ok(s) => break s,
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
@@ -1389,9 +1423,10 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
     // 3,000 short connections produce ~6,000 event lines (well past the pipe + 4096 queue).
     thread::scope(|scope| {
         for _ in 0..4 {
-            scope.spawn(|| {
+            let sock = &listen_sock1;
+            scope.spawn(move || {
                 for _ in 0..750 {
-                    let mut c = TcpStream::connect(listen_addr).unwrap();
+                    let mut c = UnixStream::connect(sock).unwrap();
                     c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                     c.write_all(b"p").unwrap();
                     let mut b = [0u8; 1];
@@ -1429,16 +1464,20 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
     );
 
     // 2. SIGTERM also exits promptly when stdout stays unread until process exit.
-    let listen_addr2 = free_addr();
     let mut child2 = Command::new(env!("CARGO_BIN_EXE_wire"))
-        .args(["-l", &listen_addr2.to_string(), "-t", &backend.to_string()])
+        .args([
+            "-l",
+            listen_sock2.to_str().unwrap(),
+            "-t",
+            backend_sock.to_str().unwrap(),
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let _unread_stdout = child2.stdout.take().unwrap();
     let mut first = loop {
-        match TcpStream::connect(listen_addr2) {
+        match UnixStream::connect(&listen_sock2) {
             Ok(s) => break s,
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
@@ -1454,10 +1493,11 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
     // Fill the kernel pipe (~64 KiB) so the writer thread is blocked in `write`.
     thread::scope(|scope| {
         for _ in 0..4 {
-            scope.spawn(|| {
+            let sock = &listen_sock2;
+            scope.spawn(move || {
                 let mut b = [0u8; 1];
                 for _ in 0..300 {
-                    let mut c = TcpStream::connect(listen_addr2).unwrap();
+                    let mut c = UnixStream::connect(sock).unwrap();
                     c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                     c.write_all(b"x").unwrap();
                     c.read_exact(&mut b).unwrap();
