@@ -1,4 +1,5 @@
-# Checks every pull request, and `main` after every merge.
+# Checks every pull request, and `main` after every merge, using a pinned
+# release of cimple.
 name: CI
 
 on:
@@ -16,6 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CIMPLE_VERSION: v1.0.0
 
 jobs:
   check:
@@ -24,27 +26,59 @@ jobs:
     # that fetches the crates of private repositories, and it keeps its files
     # from one run to the next, so nothing is downloaded or built twice.
     runs-on: self-hosted
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       # Outside the checkout, which is emptied before every run, so that
       # only what changed is built again.
       CARGO_TARGET_DIR: ${{ github.workspace }}/../wire-target
+      CIMPLE_BIN_ROOT: ${{ github.workspace }}/../wire-cimple-bin
     steps:
       - name: Fetch the repository
         uses: actions/checkout@v7
         with:
+          # Depth 2 fetches a pull request merge commit and both parents (`HEAD^1` is `base.sha`),
+          # so `git merge-base <base.sha> HEAD` succeeds without fetching full repository history.
+          fetch-depth: 2
           # The machine outlives the run, so no access to GitHub stays on it.
           persist-credentials: false
 
-      - name: Check the format
-        run: cargo fmt --check
-
-      - name: Check the lints, and refuse every warning
+      - name: Ensure toolchains are on PATH
         run: |
-          cargo clippy --locked --all-targets -- --deny warnings
-          cargo clippy --locked --all-features --all-targets -- --deny warnings
+          set -eu
+          if [ -d "$HOME/.cargo/bin" ]; then
+            echo "$HOME/.cargo/bin" >> "${GITHUB_PATH}"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install
 
-      - name: Run the tests, with the examples in code of the README
+      - name: Ensure pinned cimple release
         run: |
-          cargo test --locked
-          cargo test --locked --all-features
+          set -eu
+          install_dir="${CIMPLE_BIN_ROOT}/${CIMPLE_VERSION}"
+          if [ ! -x "${install_dir}/bin/cimple" ]; then
+            mkdir -p "${CIMPLE_BIN_ROOT}"
+            staging_dir="${install_dir}.tmp.$$"
+            rm -rf "${staging_dir}"
+            trap 'rm -rf "${staging_dir}"' EXIT
+            CARGO_NET_GIT_FETCH_WITH_CLI=true \
+            CARGO_TARGET_DIR="${staging_dir}/target" \
+              cargo install \
+                --git ssh://git@github.com/x-tangent-lab/cimple.git \
+                --tag "${CIMPLE_VERSION}" \
+                --locked \
+                --root "${staging_dir}"
+            rm -rf "${staging_dir}/target"
+            rm -rf "${install_dir}"
+            mv "${staging_dir}" "${install_dir}"
+            trap - EXIT
+          fi
+          echo "${install_dir}/bin" >> "${GITHUB_PATH}"
+          "${install_dir}/bin/cimple" --version
+
+      - name: Run cimple for pull request
+        if: github.event_name == 'pull_request'
+        run: cimple run -c ci.cimple --base "${{ github.event.pull_request.base.sha }}"
+
+      - name: Run cimple for main
+        if: github.event_name != 'pull_request'
+        run: cimple run -c ci.cimple --everything

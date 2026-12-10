@@ -2,7 +2,7 @@
 
 Serve a socket, and join each connection that comes to it to another one, for TCP, Unix sockets, Linux `AF_VSOCK`, and UDP — or bridge any two already-open streams directly.
 
-This describes the crate on 8 December 2026.
+This describes the crate on 10 December 2026.
 
 ## Scope
 
@@ -125,9 +125,12 @@ Root command driven by `clic` 2.0 (`#[derive(Clic)]`, `overrides = "both"`).
 - `src/main.rs`: `wire` CLI via `clic` 2.0 (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
 - `src/output.rs`: CLI-only bounded non-blocking stdout event writer thread with drop counting and bounded shutdown flush.
 - `src/control.rs`: CLI-only non-blocking multiplexed owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
-- `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `trial/mod.rs`.
+- `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `support/mod.rs`, `trial/mod.rs`.
+- `ci.cimple` & `.github/workflows/ci.yml`: `cimple`-driven CI pipeline covering formatting (`rustfmt` + `cimple fmt`), `clippy` and unit tests across default and `--all-features`, `rustdoc` with `-D warnings`, per-suite integration tests, `x86_64-unknown-linux-musl` target tests, plus release tests, heavy stress scenarios, and release benchmarks on `main` (`--everything`) or when their files change.
 
 ## Decisions
+
+- **`cimple` CI and `linux-musl` compatibility.** On 10 December 2026 the owner approved adopting `cimple` (`ci.cimple` via pinned `v1.0.0`) as the main CI driver with release tests, heavy stress tests, and release benchmarks on every `main` run, and fixing `x86_64-unknown-linux-musl` `libc` ABI mismatches in `src/datagram.rs` and `src/socket.rs`.
 
 - **Upgraded `clic` to `v2.0.0` and `v1.1.1`.** On 8 December 2026 the owner requested upgrading the optional `command` dependency from `clic` `v1.2.0` to `v2.0.0` and releasing `v1.1.1`.
 

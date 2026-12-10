@@ -11,4 +11,4 @@ Each job runs as the user who set the runner up, with everything that user can r
 
 ## What it keeps
 
-The runner is several copies of GitHub's runner program, and a job runs on any of them. What cargo builds stays in the folder of the copy that ran the job, in `_work/wire/wire-target`, from one run to the next. Deleting that folder makes the next run on that copy build everything again.
+The runner is several copies of GitHub's runner program, and a job runs on any of them. What cargo builds stays in `_work/wire/wire-target`, and the pinned `cimple` binary stays in `_work/wire/wire-cimple-bin`, from one run to the next. Deleting those folders makes the next run on that copy rebuild them.
