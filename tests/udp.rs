@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use wire::udp::{self, Connection};
 use wire::{Config, EndReason, Event, Serving};
 
+mod support;
+
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -750,6 +752,8 @@ fn handle_escalates_udp_drain_immediately() {
 fn pre_join_kept_cap_flush_max_bytes_zero_limits_and_on_end_panic() {
     use std::sync::{Arc, Barrier};
 
+    support::silence_expected_panics();
+
     // 1. Over-limit pre-join burst (> 64 datagrams): first 64 arrive in exact order.
     let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
     backend.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -848,7 +852,7 @@ fn pre_join_kept_cap_flush_max_bytes_zero_limits_and_on_end_panic() {
                 4 => {
                     connection
                         .max_bytes(2)
-                        .on_end(|_| panic!("intentional udp on_end panic"))
+                        .on_end(|_| panic!("{}udp on_end panic", support::EXPECTED_PANIC_PREFIX))
                         .join(toward(to));
                 }
                 _ => {

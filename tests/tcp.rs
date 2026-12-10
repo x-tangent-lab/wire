@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use wire::tcp::{self, Connection};
 use wire::{Config, EndReason, Event, Keepalive, Serving};
 
+mod support;
+
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -699,6 +701,7 @@ fn reuseport_binds_multiple_servings_on_same_port() {
 /// disturbing siblings, and `Config::on_event` reports decision panics.
 #[test]
 fn close_evicts_single_connection_and_on_event_reports_panics() {
+    support::silence_expected_panics();
     let server_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
     let port = server_listener.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -738,7 +741,7 @@ fn close_evicts_single_connection_and_on_event_reports_panics() {
                 let mut buf = [0u8; 8];
                 let _ = connection.client().read(&mut buf);
             }
-            _ => panic!("expected test panic on {id}"),
+            _ => panic!("{}test panic on {id}", support::EXPECTED_PANIC_PREFIX),
         }
     })
     .unwrap();
@@ -992,6 +995,8 @@ fn full_duplex_backpressure_and_both_asymmetric_half_close_orders() {
 fn zero_limits_oversized_prepend_prefix_truncation_and_on_end_panic_isolation() {
     use std::os::unix::net::UnixStream;
 
+    support::silence_expected_panics();
+
     // 1. `max_connections(0)` drains and drops cleanly without hanging.
     let zero_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
     let zero_serving = tcp::serve(zero_listener, Config::new().max_connections(0), |_| {}).unwrap();
@@ -1052,7 +1057,7 @@ fn zero_limits_oversized_prepend_prefix_truncation_and_on_end_panic_isolation() 
                 connection
                     .prepend(b"ok")
                     .max_bytes(2)
-                    .on_end(move |_| panic!("intentional on_end panic"))
+                    .on_end(move |_| panic!("{}tcp on_end panic", support::EXPECTED_PANIC_PREFIX))
                     .join(dest);
             }
             _ => {

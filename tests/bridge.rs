@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use wire::{Bridge, Config, EndReason, JoinErrorKind, Keepalive};
 
+mod support;
+
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Wires a `UnixStream` directly to a `TcpStream` via `Bridge`, with
@@ -295,6 +297,7 @@ fn handle_escalates_bridge_drain_and_closes_admission() {
 /// behave identically on `Bridge`.
 #[test]
 fn zero_limits_oversized_prepend_and_on_end_panic_isolation() {
+    support::silence_expected_panics();
     // 1. `max_connections(0)` refuses pairs with untouched streams and drains cleanly.
     let zero_bridge = Bridge::new(Config::new().max_connections(0)).unwrap();
     let (a, b) = UnixStream::pair().unwrap();
@@ -365,7 +368,7 @@ fn zero_limits_oversized_prepend_and_on_end_panic_isolation() {
         .pair(pa, pb)
         .prepend(b"hi")
         .max_bytes(2)
-        .on_end(|_| panic!("intentional bridge on_end panic"))
+        .on_end(|_| panic!("{}bridge on_end panic", support::EXPECTED_PANIC_PREFIX))
         .join()
         .unwrap();
     let mut buf = Vec::new();
