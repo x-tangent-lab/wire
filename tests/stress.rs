@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use wire::{Bridge, Config, Event, tcp, udp};
 
+mod support;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Serializes exact process-wide fd/thread accounting tests against parallel
@@ -369,6 +371,7 @@ fn rst_storms_during_backpressure_never_corrupt_shared_splice_pipe() {
 /// never break `max_connections`, and never hang shutdown.
 #[test]
 fn panicking_decision_functions_never_leak_slots_or_hang() {
+    support::silence_expected_panics();
     let _shared = PROCESS_LOCK.read().unwrap();
 
     // TCP panic recovery with tight max_connections = 3.
@@ -389,7 +392,11 @@ fn panicking_decision_functions_never_leak_slots_or_hang() {
         Config::new().max_connections(3),
         move |conn| {
             if conn.number() % 2 == 1 {
-                panic!("intentional decision panic on tcp {}", conn.number());
+                panic!(
+                    "{}decision panic on tcp {}",
+                    support::EXPECTED_PANIC_PREFIX,
+                    conn.number()
+                );
             }
             conn.join(TcpStream::connect(tcp_to).unwrap());
         },
@@ -429,7 +436,11 @@ fn panicking_decision_functions_never_leak_slots_or_hang() {
             .idle(Duration::from_millis(80)),
         move |conn| {
             if conn.first() == b"panic" {
-                panic!("intentional decision panic on udp {}", conn.number());
+                panic!(
+                    "{}decision panic on udp {}",
+                    support::EXPECTED_PANIC_PREFIX,
+                    conn.number()
+                );
             }
             let dest = UdpSocket::bind("127.0.0.1:0").unwrap();
             dest.connect(udp_to).unwrap();
@@ -649,6 +660,7 @@ impl Rng {
 fn seeded_multi_transport_chaos_preserves_all_invariants() {
     use std::os::unix::net::UnixStream;
 
+    support::silence_expected_panics();
     let _exclusive = PROCESS_LOCK.write().unwrap();
     let baseline_fds = open_fds();
     let baseline_threads = thread_count();
@@ -687,7 +699,10 @@ fn seeded_multi_transport_chaos_preserves_all_invariants() {
             }
             // Chaos connection: mix panics, rejections, caps, and panicking `on_end`.
             match id % 7 {
-                0 => panic!("chaos tcp decision panic #{id}"),
+                0 => panic!(
+                    "{}chaos tcp decision panic #{id}",
+                    support::EXPECTED_PANIC_PREFIX
+                ),
                 1 => {} // drop without joining
                 2 => {
                     if let Ok(dest) = TcpStream::connect(tcp_backend) {
@@ -704,7 +719,12 @@ fn seeded_multi_transport_chaos_preserves_all_invariants() {
                 4 => {
                     if let Ok(dest) = TcpStream::connect(tcp_backend) {
                         conn.prepend(tag)
-                            .on_end(move |_| panic!("chaos tcp on_end panic #{id}"))
+                            .on_end(move |_| {
+                                panic!(
+                                    "{}chaos tcp on_end panic #{id}",
+                                    support::EXPECTED_PANIC_PREFIX
+                                )
+                            })
                             .join(dest);
                     }
                 }
@@ -735,7 +755,10 @@ fn seeded_multi_transport_chaos_preserves_all_invariants() {
         move |conn| {
             let id = conn.number();
             if conn.first().starts_with(b"PANIC") {
-                panic!("chaos udp decision panic #{id}");
+                panic!(
+                    "{}chaos udp decision panic #{id}",
+                    support::EXPECTED_PANIC_PREFIX
+                );
             }
             if conn.first().starts_with(b"DROP") {
                 return;
@@ -750,7 +773,10 @@ fn seeded_multi_transport_chaos_preserves_all_invariants() {
                 conn.max_bytes(32)
                     .on_end(move |_| {
                         if id.is_multiple_of(3) {
-                            panic!("chaos udp on_end panic #{id}");
+                            panic!(
+                                "{}chaos udp on_end panic #{id}",
+                                support::EXPECTED_PANIC_PREFIX
+                            );
                         }
                     })
                     .join(dest);
@@ -892,7 +918,12 @@ fn seeded_multi_transport_chaos_preserves_all_invariants() {
                     pair = pair.max_bytes(256);
                 }
                 if iter.is_multiple_of(11) {
-                    pair = pair.on_end(|_| panic!("chaos bridge on_end panic"));
+                    pair = pair.on_end(|_| {
+                        panic!(
+                            "{}chaos bridge on_end panic",
+                            support::EXPECTED_PANIC_PREFIX
+                        )
+                    });
                 }
                 let Ok(_id) = pair.join() else {
                     continue;

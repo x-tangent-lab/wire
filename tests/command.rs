@@ -725,19 +725,17 @@ fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));
     let forward = trial::start(cmd.arg("--control").arg(&ctl_path)).unwrap();
 
-    // Wait for control socket to appear and verify owner-only 0o600 mode.
+    // Wait until the control socket is bound, `chmod`'d, and serving requests.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !ctl_path.exists() && std::time::Instant::now() < deadline {
-        thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let mode = fs::symlink_metadata(&ctl_path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
-
-    let ctl = UnixStream::connect(&ctl_path).unwrap();
+    let ctl = loop {
+        match UnixStream::connect(&ctl_path) {
+            Ok(stream) => break stream,
+            Err(_) if std::time::Instant::now() < deadline => {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => panic!("control socket never became ready: {err}"),
+        }
+    };
     let mut reader = BufReader::new(ctl.try_clone().unwrap());
     let mut writer = ctl;
     let ask_ctl =
@@ -749,8 +747,14 @@ fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
             line
         };
 
-    // Empty initially.
+    // Empty initially, and socket file has owner-only `0o600` permissions.
     assert_eq!(ask_ctl(&mut reader, &mut writer, "list"), "ok 0\n");
+    let mode = fs::symlink_metadata(&ctl_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
 
     // Add a forward dynamically.
     let added = ask_ctl(

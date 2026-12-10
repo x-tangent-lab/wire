@@ -215,6 +215,23 @@ mod tests {
 
     #[test]
     fn rejected_submit_returns_item_without_dropping_and_panics_recover() {
+        const PREFIX: &str = "[expected-panic] ";
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let msg = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str));
+                if msg.is_some_and(|m| m.starts_with(PREFIX)) {
+                    return;
+                }
+                prev(info);
+            }));
+        });
+
         let (ev_tx, ev_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let hook: EventHook = Arc::new(move |ev| {
@@ -225,7 +242,7 @@ mod tests {
         let workers = Workers::new(
             move |(id, _flag): (u64, DropFlag)| {
                 if id == 1 {
-                    panic!("expected panic");
+                    panic!("{PREFIX}worker decision panic");
                 }
                 let _ = done_tx.send(id);
             },
