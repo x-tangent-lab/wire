@@ -226,6 +226,8 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
     let to = "to = \"127.0.0.1:9\"";
     let folder = sock_dir("bad");
     let never_created = folder.join("never.sock");
+    let held_file = folder.join("held.txt");
+    fs::write(&held_file, "not a socket").unwrap();
 
     for (name, text, said) in [
         ("key", format!("{free}\n{to}\nmax = 3\n"), "`max`"),
@@ -310,8 +312,9 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         (
             "taken",
             format!(
-                "[forwards.a]\nlisten = \"./command-never-created.sock\"\n{to}\n\n\
-                 [forwards.taken]\nlisten = \"{taken}\"\n{to}\n"
+                "[forwards.a]\nlisten = \"{}\"\n{to}\n\n\
+                 [forwards.taken]\nlisten = \"{taken}\"\n{to}\n",
+                never_created.display()
             ),
             &taken.to_string(),
         ),
@@ -321,11 +324,14 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
             format!("{free}\nto = \"/tmp/a.sock\"\nprotocol = \"udp\"\n"),
             "carries a stream",
         ),
-        // A path where something is that is no socket: this very file.
+        // A path where something is that is no socket: a regular file.
         (
             "held",
-            format!("[forwards.held]\nlisten = \"./command-held.toml\"\n{to}\n"),
-            "command-held.toml: ",
+            format!(
+                "[forwards.held]\nlisten = \"{}\"\n{to}\n",
+                held_file.display()
+            ),
+            "held.txt: ",
         ),
     ] {
         let forward = start(name, &text, &[]);
@@ -784,11 +790,20 @@ fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
     reader.read_line(&mut row).unwrap();
     assert_eq!(row, format!("web {place} -> {backend}\n"));
 
-    // `stats web` shows exact counters.
-    assert_eq!(ask_ctl(&mut reader, &mut writer, "stats web"), "ok 1\n");
-    row.clear();
-    reader.read_line(&mut row).unwrap();
-    assert_eq!(row, "web active=0 accepted=1 joined=1 sent=4 received=8\n");
+    // `stats web` shows exact counters (`on_end` emits before `release` drops `active`).
+    let expected = "web active=0 accepted=1 joined=1 sent=4 received=8\n";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut row = String::new();
+    loop {
+        assert_eq!(ask_ctl(&mut reader, &mut writer, "stats web"), "ok 1\n");
+        row.clear();
+        reader.read_line(&mut row).unwrap();
+        if row == expected || std::time::Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(row, expected);
 
     // Add a Unix forward dynamically with explicit `mode=0600` and drop it.
     let dyn_sock = folder.join("dyn.sock");
