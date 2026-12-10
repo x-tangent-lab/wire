@@ -882,3 +882,319 @@ fn handle_closes_connections_and_escalates_active_drain() {
     assert_eq!(stats.active, 0);
     assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok((2, EndReason::Stopped)));
 }
+
+/// Simultaneous full-duplex streaming under constrained socket buffers plus
+/// both asymmetric half-close orders preserve every byte and exact counters.
+#[test]
+fn full_duplex_backpressure_and_both_asymmetric_half_close_orders() {
+    use std::os::fd::AsRawFd;
+
+    fn set_small_bufs(stream: &TcpStream) {
+        let _ = stream.set_nodelay(true);
+        // Keep buffers at 64 KiB (>= loopback MSS) so backpressure triggers
+        // without Linux Silly Window Syndrome 200 ms zero-window probe stalls.
+        let size: libc::c_int = 64 * 1024;
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            // SAFETY: `SO_SNDBUF`/`SO_RCVBUF` take a `c_int`.
+            let _ = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    std::ptr::from_ref(&size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
+    }
+
+    let make_bytes = |len: usize, seed: u8| -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 5)) as u8))
+            .collect()
+    };
+
+    // Case 1: full simultaneous 1 MiB each way.
+    // Case 2: client half-closes early (64 KiB) while server streams 1 MiB back.
+    // Case 3: server half-closes early (64 KiB) while client streams 1 MiB forward.
+    let cases = [
+        (1024 * 1024usize, 1024 * 1024usize, 0x11u8, 0x77u8),
+        (64 * 1024, 1024 * 1024, 0x22, 0x88),
+        (1024 * 1024, 64 * 1024, 0x33, 0x99),
+    ];
+
+    for (c2s_len, s2c_len, c2s_seed, s2c_seed) in cases {
+        let c2s = make_bytes(c2s_len, c2s_seed);
+        let s2c = make_bytes(s2c_len, s2c_seed);
+        let expected_c2s = c2s.clone();
+        let expected_s2c = s2c.clone();
+
+        let backend = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let srv_handle = thread::spawn(move || {
+            let (conn, _) = backend.accept().unwrap();
+            set_small_bufs(&conn);
+            let mut reader = conn.try_clone().unwrap();
+            let mut writer = conn;
+            let write_t = thread::spawn(move || {
+                writer.write_all(&s2c).unwrap();
+                writer.shutdown(Shutdown::Write).unwrap();
+            });
+            let mut got = Vec::with_capacity(c2s_len);
+            reader.read_to_end(&mut got).unwrap();
+            write_t.join().unwrap();
+            assert_eq!(got, expected_c2s);
+        });
+
+        let (ended_tx, ended_rx) = mpsc::channel();
+        let (addr, serving) = serve(LOOPBACK, 8, move |connection| {
+            let dest = TcpStream::connect(backend_addr).unwrap();
+            set_small_bufs(&dest);
+            let ended_tx = ended_tx.clone();
+            connection
+                .on_end(move |ended| {
+                    let _ = ended_tx.send(ended);
+                })
+                .join(dest);
+        });
+
+        let client = connect(addr);
+        set_small_bufs(&client);
+        let mut c_reader = client.try_clone().unwrap();
+        let mut c_writer = client;
+        let send_t = thread::spawn(move || {
+            c_writer.write_all(&c2s).unwrap();
+            c_writer.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut got = Vec::with_capacity(s2c_len);
+        c_reader.read_to_end(&mut got).unwrap();
+        send_t.join().unwrap();
+        srv_handle.join().unwrap();
+        assert_eq!(got, expected_s2c);
+
+        let ended = ended_rx.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(ended.reason, EndReason::Eof);
+        assert_eq!(ended.sent, c2s_len as u64);
+        assert_eq!(ended.received, s2c_len as u64);
+
+        let stats = serving.drain(Some(PATIENCE));
+        assert_eq!(stats.active, 0);
+        assert_eq!(stats.sent, c2s_len as u64);
+        assert_eq!(stats.received, s2c_len as u64);
+    }
+}
+
+/// Zero limits (`max_connections(0)`, `max_bytes(0)`, `max_duration(0)`),
+/// oversized `prepend`/`prepend_to_client` backpressure flushing, prefix
+/// truncation under `max_bytes`, and panicking `on_end` callbacks all preserve
+/// loop liveness and exact accounting.
+#[test]
+fn zero_limits_oversized_prepend_prefix_truncation_and_on_end_panic_isolation() {
+    use std::os::unix::net::UnixStream;
+
+    // 1. `max_connections(0)` drains and drops cleanly without hanging.
+    let zero_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let zero_serving = tcp::serve(zero_listener, Config::new().max_connections(0), |_| {}).unwrap();
+    let stats = zero_serving.drain(Some(PATIENCE));
+    assert_eq!(stats.accepted, 0);
+    assert_eq!(stats.active, 0);
+
+    // 2. `max_bytes(0)`, `max_duration(0)`, prefix truncation on `prepend` and
+    //    `prepend_to_client`, and panicking `on_end` isolation.
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let (peer_tx, peer_rx) = mpsc::channel();
+    let (addr, serving) = serve(LOOPBACK, 8, move |connection| {
+        let id = connection.number();
+        let (dest, peer) = UnixStream::pair().unwrap();
+        let _ = peer_tx.send((id, peer));
+        let ended_tx = ended_tx.clone();
+        match id {
+            1 => {
+                connection
+                    .max_bytes(0)
+                    .on_end(move |e| {
+                        let _ = ended_tx.send((id, e));
+                    })
+                    .join(dest);
+            }
+            2 => {
+                connection
+                    .max_duration(Duration::ZERO)
+                    .on_end(move |e| {
+                        let _ = ended_tx.send((id, e));
+                    })
+                    .join(dest);
+            }
+            3 => {
+                // `max_bytes(4)` hits inside `prepend` (6 bytes -> 4 sent, 0 received).
+                connection
+                    .prepend(b"ABCDEF")
+                    .prepend_to_client(b"XYZ")
+                    .max_bytes(4)
+                    .on_end(move |e| {
+                        let _ = ended_tx.send((id, e));
+                    })
+                    .join(dest);
+            }
+            4 => {
+                // `max_bytes(8)` allows all 6 bytes of `prepend`, then caps `prepend_to_client` at 2.
+                connection
+                    .prepend(b"ABCDEF")
+                    .prepend_to_client(b"123456")
+                    .max_bytes(8)
+                    .on_end(move |e| {
+                        let _ = ended_tx.send((id, e));
+                    })
+                    .join(dest);
+            }
+            5 => {
+                // Panicking `on_end` must not crash the epoll loop or leak its slot.
+                connection
+                    .prepend(b"ok")
+                    .max_bytes(2)
+                    .on_end(move |_| panic!("intentional on_end panic"))
+                    .join(dest);
+            }
+            _ => {
+                // Oversized prefixes (512 KiB each way) flush under EPOLLOUT backpressure.
+                let big_dest = vec![b'D'; 512 * 1024];
+                let big_client = vec![b'C'; 512 * 1024];
+                connection
+                    .prepend(big_dest)
+                    .prepend_to_client(big_client)
+                    .on_end(move |e| {
+                        let _ = ended_tx.send((id, e));
+                    })
+                    .join(dest);
+            }
+        }
+    });
+
+    // Conn 1: max_bytes(0)
+    let c1 = connect(addr);
+    assert_eq!(read_all(&c1), "");
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (id, e.reason, e.sent, e.received),
+        (1, EndReason::MaxBytes, 0, 0)
+    );
+    drop(peer_rx.recv_timeout(PATIENCE).unwrap());
+
+    // Conn 2: max_duration(0)
+    let c2 = connect(addr);
+    assert_eq!(read_all(&c2), "");
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (id, e.reason, e.sent, e.received),
+        (2, EndReason::MaxDuration, 0, 0)
+    );
+    drop(peer_rx.recv_timeout(PATIENCE).unwrap());
+
+    // Conn 3: cap hits inside `prepend`
+    let c3 = connect(addr);
+    let (_, mut p3) = peer_rx.recv_timeout(PATIENCE).unwrap();
+    let mut got3 = Vec::new();
+    p3.read_to_end(&mut got3).unwrap();
+    assert_eq!(got3, b"ABCD");
+    assert_eq!(read_all(&c3), "");
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (id, e.reason, e.sent, e.received),
+        (3, EndReason::MaxBytes, 4, 0)
+    );
+
+    // Conn 4: cap hits inside `prepend_to_client`
+    let c4 = connect(addr);
+    let (_, mut p4) = peer_rx.recv_timeout(PATIENCE).unwrap();
+    let mut got4 = Vec::new();
+    p4.read_to_end(&mut got4).unwrap();
+    assert_eq!(got4, b"ABCDEF");
+    assert_eq!(read_all(&c4), "12");
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (id, e.reason, e.sent, e.received),
+        (4, EndReason::MaxBytes, 6, 2)
+    );
+
+    // Conn 5: panicking `on_end`
+    let c5 = connect(addr);
+    let (_, mut p5) = peer_rx.recv_timeout(PATIENCE).unwrap();
+    let mut got5 = Vec::new();
+    p5.read_to_end(&mut got5).unwrap();
+    assert_eq!(got5, b"ok");
+    let _ = read_all(&c5);
+
+    // Conn 6: loop is still alive after panic, and oversized prefixes flush completely.
+    let mut c6 = connect(addr);
+    let (_, mut p6) = peer_rx.recv_timeout(PATIENCE).unwrap();
+    let reader_p6 = thread::spawn(move || {
+        let mut p6_writer = p6.try_clone().unwrap();
+        let wt = thread::spawn(move || {
+            p6_writer.write_all(b"TAIL-FROM-DEST").unwrap();
+            p6_writer.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut got = Vec::new();
+        p6.read_to_end(&mut got).unwrap();
+        wt.join().unwrap();
+        got
+    });
+    let mut c6_writer = c6.try_clone().unwrap();
+    let c6_wt = thread::spawn(move || {
+        c6_writer.write_all(b"TAIL-FROM-CLIENT").unwrap();
+        c6_writer.shutdown(Shutdown::Write).unwrap();
+    });
+    let mut c6_got = Vec::new();
+    c6.read_to_end(&mut c6_got).unwrap();
+    c6_wt.join().unwrap();
+    let p6_got = reader_p6.join().unwrap();
+
+    assert_eq!(p6_got.len(), 512 * 1024 + 16);
+    assert!(p6_got[..512 * 1024].iter().all(|&b| b == b'D'));
+    assert_eq!(&p6_got[512 * 1024..], b"TAIL-FROM-CLIENT");
+
+    assert_eq!(c6_got.len(), 512 * 1024 + 14);
+    assert!(c6_got[..512 * 1024].iter().all(|&b| b == b'C'));
+    assert_eq!(&c6_got[512 * 1024..], b"TAIL-FROM-DEST");
+
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(id, 6);
+    assert_eq!(e.reason, EndReason::Eof);
+    assert_eq!(e.sent, (512 * 1024 + 16) as u64);
+    assert_eq!(e.received, (512 * 1024 + 14) as u64);
+
+    let _ = c1.shutdown(Shutdown::Both);
+    let stats = serving.drain(Some(PATIENCE));
+    assert_eq!(stats.active, 0);
+}
+
+/// `tcp::connect_from` rejects IPv4/IPv6 family mismatches and binds the exact
+/// requested local source IP on both IPv4 and IPv6 loopback.
+#[test]
+fn connect_from_binds_source_ip_and_rejects_family_mismatch() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let v4_server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let v4_addr = v4_server.local_addr().unwrap();
+    let v6_server = TcpListener::bind("[::1]:0").unwrap();
+    let v6_addr = v6_server.local_addr().unwrap();
+
+    // Family mismatches return `AddrNotAvailable`.
+    let err = tcp::connect_from(IpAddr::V6(Ipv6Addr::LOCALHOST), v4_addr, PATIENCE).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AddrNotAvailable);
+    let err = tcp::connect_from(IpAddr::V4(Ipv4Addr::LOCALHOST), v6_addr, PATIENCE).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AddrNotAvailable);
+
+    // Explicit IPv4 source `127.0.0.2` is observed by the server.
+    let source_v4 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let client_v4 = tcp::connect_from(source_v4, v4_addr, PATIENCE).unwrap();
+    let (_, seen_v4) = v4_server.accept().unwrap();
+    assert_eq!(seen_v4.ip(), source_v4);
+    assert_eq!(client_v4.local_addr().unwrap().ip(), source_v4);
+
+    // Explicit IPv6 source `::1` works cleanly.
+    let source_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let client_v6 = tcp::connect_from(source_v6, v6_addr, PATIENCE).unwrap();
+    let (_, seen_v6) = v6_server.accept().unwrap();
+    assert_eq!(seen_v6.ip(), source_v6);
+    assert_eq!(client_v6.local_addr().unwrap().ip(), source_v6);
+}

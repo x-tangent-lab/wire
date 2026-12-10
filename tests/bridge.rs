@@ -288,3 +288,137 @@ fn handle_escalates_bridge_drain_and_closes_admission() {
         .expect_err("stopped bridge rejects join");
     assert_eq!(err.kind(), JoinErrorKind::Closed);
 }
+
+/// Zero limits (`max_connections(0)`, `max_bytes(0)`, `max_duration(0)`,
+/// `idle(Some(0))`), oversized symmetric prefixes flushed under backpressure,
+/// mid-prefix `max_bytes` truncation, and panicking `on_end` isolation all
+/// behave identically on `Bridge`.
+#[test]
+fn zero_limits_oversized_prepend_and_on_end_panic_isolation() {
+    // 1. `max_connections(0)` refuses pairs with untouched streams and drains cleanly.
+    let zero_bridge = Bridge::new(Config::new().max_connections(0)).unwrap();
+    let (a, b) = UnixStream::pair().unwrap();
+    let err = zero_bridge.join(a, b).expect_err("zero capacity is full");
+    assert_eq!(err.kind(), JoinErrorKind::Full);
+    let (mut a, mut b) = err.into_streams();
+    a.write_all(b"ok").unwrap();
+    let mut check = [0u8; 2];
+    b.read_exact(&mut check).unwrap();
+    assert_eq!(&check, b"ok");
+    assert_eq!(zero_bridge.drain(Some(PATIENCE)).accepted, 0);
+
+    // 2. Zero per-pair limits, prefix truncation, panicking `on_end`, oversized prefixes.
+    let bridge = Bridge::new(Config::new().max_connections(8)).unwrap();
+
+    for (label, expected_reason) in [
+        ("max_bytes", EndReason::MaxBytes),
+        ("max_duration", EndReason::MaxDuration),
+        ("idle", EndReason::Idle),
+    ] {
+        let (_a_peer, a) = UnixStream::pair().unwrap();
+        let (b, _b_peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let pair = bridge.pair(a, b).on_end(move |e| {
+            let _ = tx.send(e);
+        });
+        let pair = match label {
+            "max_bytes" => pair.max_bytes(0),
+            "max_duration" => pair.max_duration(Duration::ZERO),
+            _ => pair.idle(Some(Duration::ZERO)),
+        };
+        pair.join().unwrap();
+        let ended = rx.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(ended.reason, expected_reason, "{label}");
+        assert_eq!((ended.sent, ended.received), (0, 0), "{label}");
+    }
+
+    // `max_bytes` truncates inside `prepend_to_a` after `prepend` succeeds.
+    let (mut a_peer, a) = UnixStream::pair().unwrap();
+    let (b, mut b_peer) = UnixStream::pair().unwrap();
+    let (tx, rx) = mpsc::channel();
+    bridge
+        .pair(a, b)
+        .prepend(b"HELLO")
+        .prepend_to_a(b"WORLD!")
+        .max_bytes(7)
+        .on_end(move |e| {
+            let _ = tx.send(e);
+        })
+        .join()
+        .unwrap();
+    let mut got_b = Vec::new();
+    b_peer.read_to_end(&mut got_b).unwrap();
+    let mut got_a = Vec::new();
+    a_peer.read_to_end(&mut got_a).unwrap();
+    assert_eq!(got_b, b"HELLO");
+    assert_eq!(got_a, b"WO");
+    let ended = rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (ended.sent, ended.received, ended.reason),
+        (5, 2, EndReason::MaxBytes)
+    );
+
+    // Panicking `on_end` does not kill the bridge loop.
+    let (_pa_peer, pa) = UnixStream::pair().unwrap();
+    let (pb, mut pb_peer) = UnixStream::pair().unwrap();
+    bridge
+        .pair(pa, pb)
+        .prepend(b"hi")
+        .max_bytes(2)
+        .on_end(|_| panic!("intentional bridge on_end panic"))
+        .join()
+        .unwrap();
+    let mut buf = Vec::new();
+    pb_peer.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"hi");
+
+    // Oversized symmetric prefixes (512 KiB each way) flush under backpressure after the panic.
+    let (mut a_peer, a) = UnixStream::pair().unwrap();
+    let (b, mut b_peer) = UnixStream::pair().unwrap();
+    let (tx, rx) = mpsc::channel();
+    bridge
+        .pair(a, b)
+        .prepend(vec![b'A'; 512 * 1024])
+        .prepend_to_a(vec![b'B'; 512 * 1024])
+        .on_end(move |e| {
+            let _ = tx.send(e);
+        })
+        .join()
+        .unwrap();
+
+    let b_task = thread::spawn(move || {
+        let mut bw = b_peer.try_clone().unwrap();
+        let wt = thread::spawn(move || {
+            bw.write_all(b"END-B").unwrap();
+            bw.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut got = Vec::new();
+        b_peer.read_to_end(&mut got).unwrap();
+        wt.join().unwrap();
+        got
+    });
+    let mut aw = a_peer.try_clone().unwrap();
+    let a_wt = thread::spawn(move || {
+        aw.write_all(b"END-A").unwrap();
+        aw.shutdown(Shutdown::Write).unwrap();
+    });
+    let mut got_a = Vec::new();
+    a_peer.read_to_end(&mut got_a).unwrap();
+    a_wt.join().unwrap();
+    let got_b = b_task.join().unwrap();
+
+    assert_eq!(got_b.len(), 512 * 1024 + 5);
+    assert!(got_b[..512 * 1024].iter().all(|&c| c == b'A'));
+    assert_eq!(&got_b[512 * 1024..], b"END-A");
+
+    assert_eq!(got_a.len(), 512 * 1024 + 5);
+    assert!(got_a[..512 * 1024].iter().all(|&c| c == b'B'));
+    assert_eq!(&got_a[512 * 1024..], b"END-B");
+
+    let ended = rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(ended.reason, EndReason::Eof);
+    assert_eq!(ended.sent, (512 * 1024 + 5) as u64);
+    assert_eq!(ended.received, (512 * 1024 + 5) as u64);
+
+    assert_eq!(bridge.drain(Some(PATIENCE)).active, 0);
+}

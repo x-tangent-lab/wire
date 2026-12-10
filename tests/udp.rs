@@ -467,7 +467,7 @@ fn per_connection_limits_stats_drain_and_reuseport() {
     thread::sleep(Duration::from_millis(40));
     let newcomer = toward(served);
     newcomer
-        .set_read_timeout(Some(Duration::from_millis(120)))
+        .set_read_timeout(Some(Duration::from_millis(80)))
         .unwrap();
     newcomer.send(b"new").unwrap();
     assert!(newcomer.recv(&mut [0u8; 16]).is_err());
@@ -740,4 +740,303 @@ fn handle_escalates_udp_drain_immediately() {
     assert!(started.elapsed() < PATIENCE);
     assert_eq!(stats.active, 0);
     assert_eq!(ended_rx.recv_timeout(PATIENCE), Ok(EndReason::Stopped));
+}
+
+/// Pre-join datagrams beyond `KEPT` (64) are cleanly dropped while preserving
+/// exact arrival order of the first 64; `max_bytes` and zero limits enforce
+/// exact boundaries during pre-join flush; panicking `on_end` does not kill
+/// the UDP `epoll` loop.
+#[test]
+fn pre_join_kept_cap_flush_max_bytes_zero_limits_and_on_end_panic() {
+    use std::sync::{Arc, Barrier};
+
+    // 1. Over-limit pre-join burst (> 64 datagrams): first 64 arrive in exact order.
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    backend.set_read_timeout(Some(PATIENCE)).unwrap();
+    let to = backend.local_addr().unwrap();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let served = socket.local_addr().unwrap();
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(std::sync::Mutex::new(gate_rx));
+    let (started_tx, started_rx) = mpsc::channel();
+    let serving = udp::serve(
+        socket,
+        Config::new().max_connections(16).idle(NEVER_QUIET),
+        move |connection| {
+            let _ = started_tx.send(connection.number());
+            let _ = gate_rx.lock().unwrap().recv_timeout(PATIENCE);
+            connection.join(toward(to));
+        },
+    )
+    .unwrap();
+
+    let sender = toward(served);
+    sender.send(b"00").unwrap();
+    assert_eq!(started_rx.recv_timeout(PATIENCE), Ok(1));
+    // Send 79 more (80 total) while decision function holds the session pending.
+    for i in 1..80u8 {
+        sender.send(format!("{i:02}").as_bytes()).unwrap();
+    }
+    // Give the epoll loop time to drain the socket into the pending buffer.
+    thread::sleep(Duration::from_millis(60));
+    gate_tx.send(()).unwrap();
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 16];
+    for _ in 0..64 {
+        let (n, _) = backend.recv_from(&mut buf).unwrap();
+        received.push(String::from_utf8(buf[..n].to_vec()).unwrap());
+    }
+    let expected: Vec<String> = (0..64u8).map(|i| format!("{i:02}")).collect();
+    assert_eq!(received, expected);
+    // No 65th pre-join datagram should be sitting on backend.
+    backend
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    assert!(backend.recv_from(&mut buf).is_err());
+
+    // Live datagram after join still flows normally.
+    backend.set_read_timeout(Some(PATIENCE)).unwrap();
+    sender.send(b"live").unwrap();
+    let (n, _) = backend.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"live");
+    drop(serving);
+
+    // 2. `max_bytes` hit mid-flush of pre-join buffered datagrams, plus
+    //    `max_bytes(0)`, `max_duration(0)`, and panicking `on_end` isolation.
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    backend.set_read_timeout(Some(PATIENCE)).unwrap();
+    let to = backend.local_addr().unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let served = socket.local_addr().unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let b_bg = Arc::clone(&barrier);
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let serving = udp::serve(
+        socket,
+        Config::new().max_connections(16).idle(NEVER_QUIET),
+        move |connection| {
+            let id = connection.number();
+            let ended_tx = ended_tx.clone();
+            match id {
+                1 => {
+                    b_bg.wait();
+                    connection
+                        .max_bytes(10)
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(toward(to));
+                }
+                2 => {
+                    connection
+                        .max_bytes(0)
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(toward(to));
+                }
+                3 => {
+                    connection
+                        .max_duration(Duration::ZERO)
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(toward(to));
+                }
+                4 => {
+                    connection
+                        .max_bytes(2)
+                        .on_end(|_| panic!("intentional udp on_end panic"))
+                        .join(toward(to));
+                }
+                _ => {
+                    connection
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(toward(to));
+                }
+            }
+        },
+    )
+    .unwrap();
+
+    // Session 1: 4 buffered datagrams of 4 bytes each with `max_bytes(10)` -> 2 sent (8B), 3rd drops.
+    let s1 = toward(served);
+    for msg in [b"aaaa", b"bbbb", b"cccc", b"dddd"] {
+        s1.send(msg).unwrap();
+    }
+    thread::sleep(Duration::from_millis(40));
+    barrier.wait();
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        let (n, _) = backend.recv_from(&mut buf).unwrap();
+        got.push(buf[..n].to_vec());
+    }
+    assert_eq!(got, vec![b"aaaa".to_vec(), b"bbbb".to_vec()]);
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (id, e.reason, e.sent, e.received),
+        (1, EndReason::MaxBytes, 8, 0)
+    );
+
+    // Session 2: max_bytes(0)
+    let s2 = toward(served);
+    s2.send(b"zero").unwrap();
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (id, e.reason, e.sent, e.received),
+        (2, EndReason::MaxBytes, 0, 0)
+    );
+
+    // Session 3: max_duration(0)
+    let s3 = toward(served);
+    s3.send(b"zero").unwrap();
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (id, e.reason, e.sent, e.received),
+        (3, EndReason::MaxDuration, 0, 0)
+    );
+
+    // Session 4: panicking `on_end`
+    let s4 = toward(served);
+    s4.send(b"ok").unwrap();
+    let (n, _) = backend.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"ok");
+
+    // Session 5: loop still works cleanly after `on_end` panic.
+    let s5 = toward(served);
+    s5.send(b"after").unwrap();
+    let (n, _) = backend.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"after");
+
+    let stats = serving.drain(Some(Duration::from_millis(50)));
+    assert_eq!(stats.active, 0);
+}
+
+/// Pre-join `Serving::close(id)` (both joined and unjoined paths), draining
+/// rejecting unknown senders while existing sessions finish, `max_connections(0)`,
+/// and `udp::connect_from` source binding / family validation.
+#[test]
+fn pre_join_close_drain_admission_zero_cap_and_connect_from() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::{Arc, Mutex};
+
+    // 1. `max_connections(0)` drains cleanly.
+    let zero_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let zero_serving = udp::serve(zero_sock, Config::new().max_connections(0), |_| {}).unwrap();
+    assert_eq!(zero_serving.drain(Some(PATIENCE)).accepted, 0);
+
+    // 2. Pre-join close followed by `join()` fires `EndReason::Closed`;
+    //    pre-join close followed by drop fires nothing and leaks no slot.
+    let shout = Shout::at("127.0.0.1:0");
+    let to = shout.address;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let served = socket.local_addr().unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (go1_tx, go1_rx) = mpsc::channel::<()>();
+    let (go2_tx, go2_rx) = mpsc::channel::<()>();
+    let go1_rx = Arc::new(Mutex::new(go1_rx));
+    let go2_rx = Arc::new(Mutex::new(go2_rx));
+    let (ended_tx, ended_rx) = mpsc::channel();
+
+    let serving = udp::serve(
+        socket,
+        Config::new()
+            .max_connections(8)
+            .idle(Duration::from_millis(300)),
+        move |connection| {
+            let id = connection.number();
+            let _ = ready_tx.send(id);
+            let ended_tx = ended_tx.clone();
+            match id {
+                1 => {
+                    let _ = go1_rx.lock().unwrap().recv_timeout(PATIENCE);
+                    connection
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(toward(to));
+                }
+                2 => {
+                    let _ = go2_rx.lock().unwrap().recv_timeout(PATIENCE);
+                    // Drop without joining after pre-join close.
+                    let _ = connection.on_end(move |e| {
+                        let _ = ended_tx.send((id, e));
+                    });
+                }
+                _ => {
+                    connection
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(toward(to));
+                }
+            }
+        },
+    )
+    .unwrap();
+
+    let s1 = toward(served);
+    s1.send(b"one").unwrap();
+    assert_eq!(ready_rx.recv_timeout(PATIENCE), Ok(1));
+    serving.close(1);
+    thread::sleep(Duration::from_millis(20));
+    go1_tx.send(()).unwrap();
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!((id, e.reason, e.sent), (1, EndReason::Closed, 0));
+
+    let s2 = toward(served);
+    s2.send(b"two").unwrap();
+    assert_eq!(ready_rx.recv_timeout(PATIENCE), Ok(2));
+    serving.close(2);
+    thread::sleep(Duration::from_millis(20));
+    go2_tx.send(()).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    assert!(ended_rx.try_recv().is_err());
+
+    // 3. While draining, existing open session #3 continues carrying traffic and
+    //    finishes on idle, while an unknown sender is ignored.
+    let s3 = toward(served);
+    assert_eq!(ask(&s3, b"open"), b"OPEN");
+    let draining = thread::spawn(move || serving.drain(Some(PATIENCE)));
+    thread::sleep(Duration::from_millis(20));
+
+    let newcomer = toward(served);
+    newcomer
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    newcomer.send(b"late").unwrap();
+    assert!(newcomer.recv(&mut [0u8; 16]).is_err());
+
+    // Existing session #3 still receives replies during drain.
+    assert_eq!(ask(&s3, b"still"), b"STILL");
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!((id, e.reason), (3, EndReason::Idle));
+    let stats = draining.join().unwrap();
+    assert_eq!(stats.active, 0);
+    assert_eq!(stats.accepted, 3);
+
+    // 4. `udp::connect_from` rejects family mismatch and binds exact source IP.
+    let v4_target = SocketAddr::from(([127, 0, 0, 1], shout.address.port()));
+    let v6_target = SocketAddr::from((Ipv6Addr::LOCALHOST, 9999));
+    assert_eq!(
+        udp::connect_from(IpAddr::V6(Ipv6Addr::LOCALHOST), v4_target)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrNotAvailable
+    );
+    assert_eq!(
+        udp::connect_from(IpAddr::V4(Ipv4Addr::LOCALHOST), v6_target)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrNotAvailable
+    );
+    let src_v4 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let bound = udp::connect_from(src_v4, v4_target).unwrap();
+    assert_eq!(bound.local_addr().unwrap().ip(), src_v4);
+    assert_eq!(ask(&bound, b"src"), b"SRC");
 }
