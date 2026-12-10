@@ -125,7 +125,7 @@ Root command driven by `clic` 2.0 (`#[derive(Clic)]`, `overrides = "both"`).
 - `src/main.rs`: `wire` CLI via `clic` 2.0 (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
 - `src/output.rs`: CLI-only bounded non-blocking stdout event writer thread with drop counting and bounded shutdown flush.
 - `src/control.rs`: CLI-only non-blocking multiplexed owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
-- `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs` (`#[ignore]` release benchmarks), `support/mod.rs`, `trial/mod.rs`.
+- `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs` (including `#[ignore]` seeded multi-transport chaos and churn soak tests), `bench.rs` (`#[ignore]` release throughput, latency percentile, scaling, scheduler, and footprint benchmarks with optional `WIRE_BENCH_JSON` NDJSON output and conservative regression guardrails), `support/mod.rs`, `trial/mod.rs`.
 - `ci.cimple` & `.github/workflows/ci.yml`: `cimple`-driven CI pipeline covering formatting (`rustfmt` + `cimple fmt`), `clippy` and unit tests across default and `--all-features`, `rustdoc` with `-D warnings`, per-suite integration tests, `x86_64-unknown-linux-musl` target tests, plus release tests, heavy stress scenarios, and release benchmarks on `main` (`--everything`) or when their files change.
 
 ## Decisions
