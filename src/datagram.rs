@@ -22,6 +22,32 @@ pub(crate) const LONGEST: usize = 65536;
 /// Maximum datagrams moved in one `recvmmsg(2)` or `sendmmsg(2)` call.
 pub(crate) const BATCH: usize = 16;
 
+/// Non-blocking flag type differs between glibc (`c_int`) and musl (`c_uint`).
+#[cfg(target_env = "musl")]
+const MMSG_DONTWAIT: libc::c_uint = libc::MSG_DONTWAIT as libc::c_uint;
+#[cfg(not(target_env = "musl"))]
+const MMSG_DONTWAIT: libc::c_int = libc::MSG_DONTWAIT;
+
+#[cfg(target_env = "musl")]
+const fn cmsg_len(n: usize) -> libc::socklen_t {
+    n as libc::socklen_t
+}
+
+#[cfg(not(target_env = "musl"))]
+const fn cmsg_len(n: usize) -> usize {
+    n
+}
+
+#[cfg(target_env = "musl")]
+const fn cmsg_len_u32(n: u32) -> libc::socklen_t {
+    n
+}
+
+#[cfg(not(target_env = "musl"))]
+const fn cmsg_len_u32(n: u32) -> usize {
+    n as usize
+}
+
 /// Room for the message that carries a local address, of either family,
 /// aligned as its header has to be.
 #[repr(C, align(8))]
@@ -76,7 +102,7 @@ impl RecvBatch {
                 hdr.msg_iov = base_iovecs.add(i);
                 hdr.msg_iovlen = 1;
                 hdr.msg_control = (*base_controls.add(i)).0.as_mut_ptr().cast();
-                hdr.msg_controllen = (*base_controls.add(i)).0.len();
+                hdr.msg_controllen = cmsg_len((*base_controls.add(i)).0.len());
                 hdr.msg_flags = 0;
                 (*base_headers.add(i)).msg_len = 0;
             }
@@ -89,7 +115,7 @@ impl RecvBatch {
                 socket.as_raw_fd(),
                 base_headers,
                 BATCH as libc::c_uint,
-                libc::MSG_DONTWAIT,
+                MMSG_DONTWAIT,
                 ptr::null_mut(),
             )
         };
@@ -193,7 +219,7 @@ impl ReplyBatch {
                 dest.as_raw_fd(),
                 base_headers.add(start),
                 avail as libc::c_uint,
-                libc::MSG_DONTWAIT,
+                MMSG_DONTWAIT,
                 ptr::null_mut(),
             )
         };
@@ -269,7 +295,7 @@ impl ReplyBatch {
                     socket.as_raw_fd(),
                     base_headers.add(offset),
                     (total - offset) as libc::c_uint,
-                    libc::MSG_DONTWAIT,
+                    MMSG_DONTWAIT,
                 )
             };
             if sent > 0 {
@@ -365,22 +391,22 @@ unsafe fn write_local_address(message: &mut libc::msghdr, control: *mut Control,
                 let mut about: libc::in_pktinfo = mem::zeroed();
                 about.ipi_spec_dst.s_addr = u32::from(from).to_be();
                 let size = size_of::<libc::in_pktinfo>() as libc::c_uint;
-                message.msg_controllen = libc::CMSG_SPACE(size) as usize;
+                message.msg_controllen = cmsg_len_u32(libc::CMSG_SPACE(size));
                 let header = libc::CMSG_FIRSTHDR(ptr::from_ref(message));
                 (*header).cmsg_level = libc::IPPROTO_IP;
                 (*header).cmsg_type = libc::IP_PKTINFO;
-                (*header).cmsg_len = libc::CMSG_LEN(size) as usize;
+                (*header).cmsg_len = cmsg_len_u32(libc::CMSG_LEN(size));
                 ptr::write_unaligned(libc::CMSG_DATA(header).cast(), about);
             }
             IpAddr::V6(from) => {
                 let mut about: libc::in6_pktinfo = mem::zeroed();
                 about.ipi6_addr.s6_addr = from.octets();
                 let size = size_of::<libc::in6_pktinfo>() as libc::c_uint;
-                message.msg_controllen = libc::CMSG_SPACE(size) as usize;
+                message.msg_controllen = cmsg_len_u32(libc::CMSG_SPACE(size));
                 let header = libc::CMSG_FIRSTHDR(ptr::from_ref(message));
                 (*header).cmsg_level = libc::IPPROTO_IPV6;
                 (*header).cmsg_type = libc::IPV6_PKTINFO;
-                (*header).cmsg_len = libc::CMSG_LEN(size) as usize;
+                (*header).cmsg_len = cmsg_len_u32(libc::CMSG_LEN(size));
                 ptr::write_unaligned(libc::CMSG_DATA(header).cast(), about);
             }
         }
