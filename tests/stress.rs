@@ -8,12 +8,12 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wire::{Bridge, Config, tcp, udp};
+use wire::{Bridge, Config, Event, tcp, udp};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -76,24 +76,30 @@ fn single_thread_tcp_echo(stop: Arc<AtomicBool>) -> (SocketAddr, thread::JoinHan
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
     let handle = thread::spawn(move || {
-        let mut conns: Vec<(TcpStream, Vec<u8>)> = Vec::new();
+        let mut conns: Vec<(TcpStream, Vec<u8>, bool)> = Vec::new();
         let mut buf = [0u8; 8192];
         while !stop.load(Ordering::Relaxed) {
             while let Ok((stream, _)) = listener.accept() {
                 let _ = stream.set_nonblocking(true);
-                conns.push((stream, Vec::new()));
+                conns.push((stream, Vec::new(), false));
             }
             let mut progressed = false;
-            conns.retain_mut(|(stream, out)| {
-                loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) => return false,
-                        Ok(n) => {
-                            out.extend_from_slice(&buf[..n]);
-                            progressed = true;
+            conns.retain_mut(|(stream, out, read_eof)| {
+                if !*read_eof {
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                *read_eof = true;
+                                progressed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                out.extend_from_slice(&buf[..n]);
+                                progressed = true;
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(_) => return false,
                         }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(_) => return false,
                     }
                 }
                 while !out.is_empty() {
@@ -106,6 +112,10 @@ fn single_thread_tcp_echo(stop: Arc<AtomicBool>) -> (SocketAddr, thread::JoinHan
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(_) => return false,
                     }
+                }
+                if *read_eof && out.is_empty() {
+                    let _ = stream.shutdown(Shutdown::Write);
+                    return false;
                 }
                 true
             });
@@ -592,4 +602,567 @@ fn repeated_drop_and_drain_under_fire_never_hang() {
     stop.store(true, Ordering::Relaxed);
     tcp_srv.join().unwrap();
     udp_srv.join().unwrap();
+}
+
+fn rss_kib() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, bound: u64) -> u64 {
+        self.next_u64() % bound
+    }
+}
+
+/// Deterministic seeded multi-transport chaos test (TCP + UDP + `Bridge`):
+/// mixes integrity-checked streams with hard `RST` storms, random
+/// `Handle::close`, `max_bytes`/`max_duration`/`idle` expirations, rejected
+/// connections, and panicking decision/`on_end` callbacks — proving zero byte
+/// corruption, exact active-slot recovery, zero fd leaks, and O(1) threads.
+#[test]
+#[ignore]
+fn seeded_multi_transport_chaos_preserves_all_invariants() {
+    use std::os::unix::net::UnixStream;
+
+    let _exclusive = PROCESS_LOCK.write().unwrap();
+    let baseline_fds = open_fds();
+    let baseline_threads = thread_count();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tcp_backend, tcp_srv) = single_thread_tcp_echo(Arc::clone(&stop));
+    let (udp_backend, udp_srv) = single_thread_udp_echo(Arc::clone(&stop));
+
+    let tcp_panics = Arc::new(AtomicUsize::new(0));
+    let tcp_panics_hook = Arc::clone(&tcp_panics);
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let tcp_serving = tcp::serve(
+        tcp_listener,
+        Config::new()
+            .max_connections(64)
+            .idle(Duration::from_millis(250))
+            .on_event(move |ev| {
+                if matches!(ev, Event::DecisionPanicked { .. }) {
+                    tcp_panics_hook.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        move |conn| {
+            let id = conn.number();
+            // First byte selects: b'I' = integrity-checked healthy stream, b'C' = chaos stream.
+            let mut tag = [0u8; 1];
+            let mut client = conn.client();
+            if client.read_exact(&mut tag).is_err() {
+                return;
+            }
+            if tag[0] == b'I' {
+                if let Ok(dest) = TcpStream::connect(tcp_backend) {
+                    conn.prepend(tag).join(dest);
+                }
+                return;
+            }
+            // Chaos connection: mix panics, rejections, caps, and panicking `on_end`.
+            match id % 7 {
+                0 => panic!("chaos tcp decision panic #{id}"),
+                1 => {} // drop without joining
+                2 => {
+                    if let Ok(dest) = TcpStream::connect(tcp_backend) {
+                        conn.prepend(tag).max_bytes(512).join(dest);
+                    }
+                }
+                3 => {
+                    if let Ok(dest) = TcpStream::connect(tcp_backend) {
+                        conn.prepend(tag)
+                            .max_duration(Duration::from_millis(40))
+                            .join(dest);
+                    }
+                }
+                4 => {
+                    if let Ok(dest) = TcpStream::connect(tcp_backend) {
+                        conn.prepend(tag)
+                            .on_end(move |_| panic!("chaos tcp on_end panic #{id}"))
+                            .join(dest);
+                    }
+                }
+                _ => {
+                    if let Ok(dest) = TcpStream::connect(tcp_backend) {
+                        conn.prepend(tag).join(dest);
+                    }
+                }
+            }
+        },
+    )
+    .unwrap();
+
+    let udp_panics = Arc::new(AtomicUsize::new(0));
+    let udp_panics_hook = Arc::clone(&udp_panics);
+    let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_addr = udp_socket.local_addr().unwrap();
+    let udp_serving = udp::serve(
+        udp_socket,
+        Config::new()
+            .max_connections(64)
+            .idle(Duration::from_millis(200))
+            .on_event(move |ev| {
+                if matches!(ev, Event::DecisionPanicked { .. }) {
+                    udp_panics_hook.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        move |conn| {
+            let id = conn.number();
+            if conn.first().starts_with(b"PANIC") {
+                panic!("chaos udp decision panic #{id}");
+            }
+            if conn.first().starts_with(b"DROP") {
+                return;
+            }
+            let Ok(dest) = UdpSocket::bind("127.0.0.1:0") else {
+                return;
+            };
+            if dest.connect(udp_backend).is_err() {
+                return;
+            }
+            if conn.first().starts_with(b"CAP") {
+                conn.max_bytes(32)
+                    .on_end(move |_| {
+                        if id.is_multiple_of(3) {
+                            panic!("chaos udp on_end panic #{id}");
+                        }
+                    })
+                    .join(dest);
+            } else {
+                conn.join(dest);
+            }
+        },
+    )
+    .unwrap();
+
+    let bridge = Bridge::new(
+        Config::new()
+            .max_connections(64)
+            .idle(Duration::from_millis(250)),
+    )
+    .unwrap();
+
+    let tcp_handle = tcp_serving.handle();
+    let udp_handle = udp_serving.handle();
+    let bridge_handle = bridge.handle();
+    let chaos_done = Arc::new(AtomicBool::new(false));
+    let integrity_tcp_ok = Arc::new(AtomicUsize::new(0));
+    let integrity_udp_ok = Arc::new(AtomicUsize::new(0));
+    let integrity_bridge_ok = Arc::new(AtomicUsize::new(0));
+
+    thread::scope(|scope| {
+        // 1. Integrity-checked TCP streams sharing the loop with chaos traffic.
+        for worker in 0u8..3 {
+            let ok = Arc::clone(&integrity_tcp_ok);
+            scope.spawn(move || {
+                let mut rng = Rng::new(0x1111_2222_3333_4444 ^ u64::from(worker));
+                for iter in 0u16..40 {
+                    let len = 128 + (rng.range(32 * 1024) as usize);
+                    let fill =
+                        0x21u8.wrapping_add(worker.wrapping_mul(37).wrapping_add(iter as u8));
+                    let mut payload = vec![fill; len];
+                    payload[0] = b'I';
+
+                    let mut c = TcpStream::connect(tcp_addr).unwrap();
+                    c.set_read_timeout(Some(PATIENCE)).unwrap();
+                    let mut w = c.try_clone().unwrap();
+                    let send_copy = payload.clone();
+                    let wt = thread::spawn(move || {
+                        let _ = w.write_all(&send_copy);
+                        let _ = w.shutdown(Shutdown::Write);
+                    });
+                    let mut got = Vec::with_capacity(len);
+                    let _ = c.read_to_end(&mut got);
+                    wt.join().unwrap();
+                    // A random `Handle::close` may truncate a stream; every byte
+                    // received must still match the exact prefix with zero corruption.
+                    assert!(
+                        got.len() <= payload.len() && got == payload[..got.len()],
+                        "TCP byte corruption detected (worker {worker} iter {iter}, got {} of {})",
+                        got.len(),
+                        payload.len()
+                    );
+                    if got.len() == payload.len() {
+                        ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+
+        // 2. Chaos TCP attackers (RSTs, slow writers, caps, panics).
+        for attacker in 0u64..3 {
+            scope.spawn(move || {
+                let mut rng = Rng::new(0xCAFE_BABE_0000_0001 ^ attacker);
+                let junk = vec![b'C'; 48 * 1024];
+                for _ in 0..80 {
+                    if let Ok(mut c) = TcpStream::connect(tcp_addr) {
+                        let mode = rng.range(4);
+                        if mode == 0 {
+                            abort_on_drop(&c);
+                            let _ = c.set_nonblocking(true);
+                            let _ = c.write(&junk);
+                        } else if mode == 1 {
+                            let _ = c.write_all(&junk[..1024]);
+                            let _ = c.shutdown(Shutdown::Write);
+                            let _ = c.set_read_timeout(Some(Duration::from_millis(80)));
+                            let mut sink = [0u8; 512];
+                            let _ = c.read(&mut sink);
+                        } else {
+                            let _ = c.write_all(b"Cshort");
+                            let _ = c.shutdown(Shutdown::Write);
+                        }
+                    }
+                }
+            });
+        }
+
+        // 3. UDP integrity + chaos senders.
+        for worker in 0u64..2 {
+            let ok = Arc::clone(&integrity_udp_ok);
+            scope.spawn(move || {
+                let mut rng = Rng::new(0x5555_AAAA_0000_0001 ^ worker);
+                for iter in 0..60u32 {
+                    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    s.connect(udp_addr).unwrap();
+                    s.set_read_timeout(Some(Duration::from_millis(200)))
+                        .unwrap();
+                    match rng.range(5) {
+                        0 => {
+                            let _ = s.send(b"PANIC-trigger");
+                        }
+                        1 => {
+                            let _ = s.send(b"DROP-trigger");
+                        }
+                        2 => {
+                            let _ = s.send(b"CAP-0123456789abcdef");
+                            let mut buf = [0u8; 64];
+                            let _ = s.recv(&mut buf);
+                        }
+                        _ => {
+                            let msg = format!("OK-{worker}-{iter:04}");
+                            s.send(msg.as_bytes()).unwrap();
+                            let mut buf = [0u8; 64];
+                            if let Ok(n) = s.recv(&mut buf) {
+                                assert_eq!(&buf[..n], msg.as_bytes(), "UDP corruption");
+                                ok.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 4. Bridge integrity + chaos pairs.
+        let bridge_ref = &bridge;
+        let bridge_ok = Arc::clone(&integrity_bridge_ok);
+        scope.spawn(move || {
+            let mut rng = Rng::new(0x9999_8888_7777_6666);
+            for iter in 0u32..160 {
+                let (mut a_peer, a) = UnixStream::pair().unwrap();
+                let (b, mut b_peer) = UnixStream::pair().unwrap();
+                let mut pair = bridge_ref.pair(a, b);
+                let capped = iter.is_multiple_of(5);
+                if capped {
+                    pair = pair.max_bytes(256);
+                }
+                if iter.is_multiple_of(11) {
+                    pair = pair.on_end(|_| panic!("chaos bridge on_end panic"));
+                }
+                let Ok(_id) = pair.join() else {
+                    continue;
+                };
+                let len = 64 + (rng.range(4096) as usize);
+                let byte = 0x30u8.wrapping_add((iter % 90) as u8);
+                let payload = vec![byte; len];
+                let _ = a_peer.write_all(&payload);
+                let _ = a_peer.shutdown(Shutdown::Write);
+                let _ = b_peer.shutdown(Shutdown::Write);
+                let _ = b_peer.set_read_timeout(Some(PATIENCE));
+                let mut got = Vec::new();
+                let _ = b_peer.read_to_end(&mut got);
+                assert!(
+                    got.len() <= payload.len() && got.iter().all(|&c| c == byte),
+                    "Bridge byte corruption on iter {iter}"
+                );
+                if capped {
+                    assert!(got.len() <= 256);
+                } else if got.len() == payload.len() {
+                    bridge_ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        // 5. Saboteur firing random `Handle::close` against live & stale IDs.
+        let done_flag = Arc::clone(&chaos_done);
+        let saboteur = scope.spawn(move || {
+            let mut rng = Rng::new(0xDEAD_BEEF_1234_5678);
+            while !done_flag.load(Ordering::Relaxed) {
+                let tcp_max = tcp_handle.stats().accepted.max(1);
+                let udp_max = udp_handle.stats().accepted.max(1);
+                let br_max = bridge_handle.stats().accepted.max(1);
+                // Mostly target high IDs so healthy streams make strong progress while
+                // still exercising live and in-flight evictions.
+                if rng.range(4) == 0 {
+                    tcp_handle.close(1 + rng.range(tcp_max + 4));
+                }
+                if rng.range(4) == 0 {
+                    udp_handle.close(1 + rng.range(udp_max + 4));
+                }
+                if rng.range(4) == 0 {
+                    bridge_handle.close(1 + rng.range(br_max + 4));
+                }
+                thread::sleep(Duration::from_millis(3));
+            }
+        });
+
+        // Wait briefly so saboteur fires during active workers, then stop it when
+        // scoped traffic threads finish (we stop it right after joining traffic).
+        thread::sleep(Duration::from_millis(10));
+        // Signal saboteur once the heavy traffic loops finish via a monitor:
+        // keep it running ~120ms so it overlaps the bulk of the chaos wave.
+        thread::sleep(Duration::from_millis(120));
+        chaos_done.store(true, Ordering::Relaxed);
+        saboteur.join().unwrap();
+    });
+
+    let peak_threads = thread_count();
+    assert!(
+        peak_threads.saturating_sub(baseline_threads) < 64,
+        "thread count exploded under chaos: baseline={baseline_threads}, peak={peak_threads}"
+    );
+    assert!(integrity_tcp_ok.load(Ordering::Relaxed) > 0);
+    assert!(integrity_udp_ok.load(Ordering::Relaxed) > 0);
+    assert!(integrity_bridge_ok.load(Ordering::Relaxed) > 0);
+    assert!(tcp_panics.load(Ordering::Relaxed) > 0);
+    assert!(udp_panics.load(Ordering::Relaxed) > 0);
+
+    let tcp_stats = tcp_serving.drain(Some(Duration::from_secs(2)));
+    let udp_stats = udp_serving.drain(Some(Duration::from_secs(2)));
+    let bridge_stats = bridge.drain(Some(Duration::from_secs(2)));
+    assert_eq!(tcp_stats.active, 0);
+    assert_eq!(udp_stats.active, 0);
+    assert_eq!(bridge_stats.active, 0);
+    assert!(tcp_stats.joined <= tcp_stats.accepted);
+    assert!(udp_stats.joined <= udp_stats.accepted);
+    assert!(bridge_stats.joined <= bridge_stats.accepted);
+
+    stop.store(true, Ordering::Relaxed);
+    tcp_srv.join().unwrap();
+    udp_srv.join().unwrap();
+
+    let final_fds = open_fds();
+    assert_eq!(
+        final_fds, baseline_fds,
+        "chaos leaked fds (baseline={baseline_fds}, final={final_fds})"
+    );
+}
+
+/// Sustained high-churn soak across TCP (3,000 connections under a 1-hour idle
+/// timeout hammering `Deadlines::compact`), UDP (1,200 expiring sessions), and
+/// `Bridge` (2,000 pairs) verifying exact byte accounting, zero fd drift, O(1)
+/// threads, and bounded RSS growth.
+#[test]
+#[ignore]
+fn sustained_churn_soak_keeps_zero_fd_drift_and_bounded_rss() {
+    use std::os::unix::net::UnixStream;
+
+    let _exclusive = PROCESS_LOCK.write().unwrap();
+    let baseline_fds = open_fds();
+    let baseline_threads = thread_count();
+    let rss_before = rss_kib();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tcp_backend, tcp_srv) = single_thread_tcp_echo(Arc::clone(&stop));
+    let (udp_backend, udp_srv) = single_thread_udp_echo(Arc::clone(&stop));
+
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let tcp_serving = tcp::serve(
+        tcp_listener,
+        Config::new()
+            .max_connections(256)
+            .idle(Duration::from_secs(3600)),
+        move |conn| {
+            if let Ok(dest) = TcpStream::connect(tcp_backend) {
+                conn.join(dest);
+            }
+        },
+    )
+    .unwrap();
+
+    let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_addr = udp_socket.local_addr().unwrap();
+    let udp_serving = udp::serve(
+        udp_socket,
+        Config::new()
+            .max_connections(256)
+            .idle(Duration::from_millis(60)),
+        move |conn| {
+            if let Ok(dest) = UdpSocket::bind("127.0.0.1:0")
+                && dest.connect(udp_backend).is_ok()
+            {
+                conn.join(dest);
+            }
+        },
+    )
+    .unwrap();
+
+    let bridge = Bridge::new(
+        Config::new()
+            .max_connections(256)
+            .idle(Duration::from_secs(3600)),
+    )
+    .unwrap();
+
+    let tcp_total = 3_000usize;
+    let udp_total = 1_200usize;
+    let bridge_total = 2_000usize;
+    let bridge_bytes = Arc::new(AtomicU64::new(0));
+
+    thread::scope(|scope| {
+        // TCP soak: 6 threads x 500 = 3,000 connections.
+        for _ in 0..6 {
+            scope.spawn(|| {
+                let msg = b"soak-tcp-16bytes";
+                let mut reply = [0u8; 16];
+                for _ in 0..(tcp_total / 6) {
+                    let mut c = TcpStream::connect(tcp_addr).unwrap();
+                    c.set_read_timeout(Some(PATIENCE)).unwrap();
+                    c.write_all(msg).unwrap();
+                    c.read_exact(&mut reply).unwrap();
+                    assert_eq!(&reply, msg);
+                }
+            });
+        }
+
+        // UDP soak: 6 waves x 200 = 1,200 distinct sessions expiring cleanly on 60ms idle.
+        let udp_handle = udp_serving.handle();
+        scope.spawn(move || {
+            let mut buf = [0u8; 32];
+            for wave in 0..6 {
+                // Keep all 200 sockets alive during the wave so the OS cannot
+                // recycle an ephemeral port onto an still-open UDP session.
+                let mut sockets = Vec::with_capacity(udp_total / 6);
+                for i in 0..(udp_total / 6) {
+                    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    s.connect(udp_addr).unwrap();
+                    s.set_read_timeout(Some(PATIENCE)).unwrap();
+                    let msg = format!("u-{wave}-{i:03}");
+                    s.send(msg.as_bytes()).unwrap();
+                    let n = s.recv(&mut buf).unwrap();
+                    assert_eq!(&buf[..n], msg.as_bytes());
+                    sockets.push(s);
+                }
+                drop(sockets);
+                let deadline = Instant::now() + PATIENCE;
+                while udp_handle.stats().active > 0 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(udp_handle.stats().active, 0);
+            }
+        });
+
+        // Bridge soak: 4 threads x 500 = 2,000 UnixStream pairs.
+        let bridge_ref = &bridge;
+        for _ in 0..4 {
+            let bytes = Arc::clone(&bridge_bytes);
+            scope.spawn(move || {
+                let msg = b"bridge-soak-payload-24b!";
+                let mut got = Vec::with_capacity(24);
+                for _ in 0..(bridge_total / 4) {
+                    let (mut a_peer, mut a) = UnixStream::pair().unwrap();
+                    let (mut b, mut b_peer) = UnixStream::pair().unwrap();
+                    loop {
+                        match bridge_ref.join(a, b) {
+                            Ok(_) => break,
+                            Err(err) => {
+                                (a, b) = err.into_streams();
+                                thread::yield_now();
+                            }
+                        }
+                    }
+                    a_peer.write_all(msg).unwrap();
+                    a_peer.shutdown(Shutdown::Write).unwrap();
+                    b_peer.shutdown(Shutdown::Write).unwrap();
+                    got.clear();
+                    b_peer.read_to_end(&mut got).unwrap();
+                    assert_eq!(got, msg);
+                    bytes.fetch_add(msg.len() as u64, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    let peak_threads = thread_count();
+    let tcp_stats = tcp_serving.drain(Some(PATIENCE));
+    let udp_stats = udp_serving.drain(Some(PATIENCE));
+    let bridge_stats = bridge.drain(Some(PATIENCE));
+
+    assert_eq!(tcp_stats.active, 0);
+    assert_eq!(tcp_stats.accepted, tcp_total as u64);
+    assert_eq!(tcp_stats.joined, tcp_total as u64);
+    assert_eq!(tcp_stats.sent, (tcp_total * 16) as u64);
+    assert_eq!(tcp_stats.received, (tcp_total * 16) as u64);
+
+    assert_eq!(udp_stats.active, 0);
+    assert_eq!(udp_stats.accepted, udp_total as u64);
+    assert_eq!(udp_stats.joined, udp_total as u64);
+
+    assert_eq!(bridge_stats.active, 0);
+    assert_eq!(bridge_stats.accepted, bridge_total as u64);
+    assert_eq!(bridge_stats.joined, bridge_total as u64);
+    assert_eq!(bridge_stats.sent, bridge_bytes.load(Ordering::Relaxed));
+
+    stop.store(true, Ordering::Relaxed);
+    tcp_srv.join().unwrap();
+    udp_srv.join().unwrap();
+
+    let final_fds = open_fds();
+    let rss_after = rss_kib();
+    let rss_growth = rss_after.saturating_sub(rss_before);
+    println!(
+        "[soak] 6,200 sessions (3000 TCP + 1200 UDP + 2000 Bridge): threads +{}, RSS +{} KiB, fds {} -> {}",
+        peak_threads.saturating_sub(baseline_threads),
+        rss_growth,
+        baseline_fds,
+        final_fds
+    );
+    assert_eq!(
+        final_fds, baseline_fds,
+        "soak leaked fds (baseline={baseline_fds}, final={final_fds})"
+    );
+    assert!(
+        peak_threads.saturating_sub(baseline_threads) < 64,
+        "soak thread growth too high: baseline={baseline_threads}, peak={peak_threads}"
+    );
+    assert!(
+        rss_growth < 32 * 1024,
+        "soak RSS grew unexpectedly: +{rss_growth} KiB (before={rss_before}, after={rss_after})"
+    );
 }

@@ -412,3 +412,142 @@ unsafe fn write_local_address(message: &mut libc::msghdr, control: *mut Control,
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn pktinfo_round_trips_across_v4_loopbacks_and_v6() {
+        // Wildcard IPv4 socket receiving on both 127.0.0.1 and 127.0.0.2.
+        let served = UdpSocket::bind("0.0.0.0:0").unwrap();
+        served.set_nonblocking(true).unwrap();
+        say_local_address(&served).unwrap();
+        let port = served.local_addr().unwrap().port();
+
+        let targets = [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ];
+        let senders: Vec<UdpSocket> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &ip)| {
+                let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                s.send_to(format!("msg-{i}").as_bytes(), SocketAddr::new(ip, port))
+                    .unwrap();
+                s
+            })
+            .collect();
+
+        let mut recv = RecvBatch::new();
+        let mut got = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while got.len() < targets.len() && std::time::Instant::now() < deadline {
+            if let Ok(n) = recv.receive(&served) {
+                for i in 0..n {
+                    let (data, from, to) = recv.get(i).unwrap();
+                    got.push((data.to_vec(), from, to));
+                }
+            }
+        }
+        assert_eq!(got.len(), targets.len());
+
+        // Echo back through `ReplyBatch` from each extracted local address.
+        let (backend_tx, backend_rx) = {
+            let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+            a.connect(b.local_addr().unwrap()).unwrap();
+            b.set_nonblocking(true).unwrap();
+            (a, b)
+        };
+        let mut replies = ReplyBatch::new();
+        for (idx, (payload, from, local_ip)) in got.iter().enumerate() {
+            backend_tx.send(payload).unwrap();
+            let range = replies.recv_into(&backend_rx).unwrap();
+            assert_eq!(range.len(), 1);
+            replies.commit(range.start, idx as u64 + 1, *from, *local_ip);
+        }
+        let mut sent_ids = Vec::new();
+        replies.flush(&served, |id, len| sent_ids.push((id, len)));
+        assert_eq!(sent_ids.len(), targets.len());
+
+        for (i, sender) in senders.iter().enumerate() {
+            let mut buf = [0u8; 32];
+            let (n, from) = sender.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], format!("msg-{i}").as_bytes());
+            assert_eq!(from, SocketAddr::new(targets[i], port));
+        }
+
+        // IPv6 wildcard socket extracts `::1`.
+        let v6 = UdpSocket::bind("[::]:0").unwrap();
+        v6.set_nonblocking(true).unwrap();
+        say_local_address(&v6).unwrap();
+        let v6_port = v6.local_addr().unwrap().port();
+        let v6_sender = UdpSocket::bind("[::1]:0").unwrap();
+        v6_sender
+            .send_to(
+                b"v6",
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6_port),
+            )
+            .unwrap();
+        let n = recv.receive(&v6).unwrap();
+        assert_eq!(n, 1);
+        let (data, _, to) = recv.get(0).unwrap();
+        assert_eq!(data, b"v6");
+        assert_eq!(to, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn reply_batch_skips_failing_entry_without_dropping_siblings() {
+        let served = UdpSocket::bind("127.0.0.1:0").unwrap();
+        served.set_nonblocking(true).unwrap();
+        say_local_address(&served).unwrap();
+
+        let good_client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        good_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let good_addr = good_client.local_addr().unwrap();
+
+        let src = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = UdpSocket::bind("127.0.0.1:0").unwrap();
+        src.connect(dst.local_addr().unwrap()).unwrap();
+        dst.set_nonblocking(true).unwrap();
+
+        let mut batch = ReplyBatch::new();
+        // Slot 0: mismatched family (IPv6 destination on IPv4 socket -> EAFNOSUPPORT).
+        src.send(b"bad-dest").unwrap();
+        let r0 = batch.recv_into(&dst).unwrap();
+        assert_eq!(r0.len(), 1);
+        batch.commit(
+            r0.start,
+            1,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9),
+            None,
+        );
+
+        // Slot 1: valid IPv4 sibling right after the failing entry.
+        src.send(b"good-sibling").unwrap();
+        let r1 = batch.recv_into(&dst).unwrap();
+        assert_eq!(r1.len(), 1);
+        batch.commit(
+            r1.start,
+            2,
+            good_addr,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        );
+
+        let mut sent = Vec::new();
+        batch.flush(&served, |id, len| sent.push((id, len)));
+        assert_eq!(sent, vec![(2, 12)]);
+        assert!(batch.is_empty());
+
+        let mut buf = [0u8; 32];
+        let n = good_client.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"good-sibling");
+    }
+}

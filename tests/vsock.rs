@@ -4,12 +4,16 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use support::SocketDir;
 use wire::vsock::{self, Addr, CID_ANY, CID_HOST, CID_LOCAL, PORT_ANY, VsockListener, VsockStream};
-use wire::{Config, EndReason, tcp};
+use wire::{Bridge, Config, EndReason, tcp};
+
+mod support;
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -151,4 +155,196 @@ fn carries_streams_between_vsock_and_tcp() {
     // Refused connection error kind check.
     let refused = VsockStream::connect_timeout(vsock_addr, Duration::from_millis(200)).unwrap_err();
     assert_ne!(refused.kind(), ErrorKind::WouldBlock);
+}
+
+/// Exercises `AF_VSOCK` parity: `vsock` <-> `UnixStream`, `vsock` <-> `vsock`,
+/// `Bridge` with `VsockStream`, `VsockStream` timeouts & addresses, `prepend`,
+/// `max_bytes`, `close`, and `Handle::stop` escalating `drain(None)`.
+#[test]
+fn vsock_supports_unix_vsock_bridge_timeouts_limits_and_handle() {
+    let Some(listener) = bind_loopback_vsock() else {
+        return;
+    };
+    let vaddr = listener.local_addr().unwrap();
+    assert_eq!(vaddr.cid, CID_LOCAL);
+    assert_ne!(vaddr.port, 0);
+
+    // 1. Direct `VsockStream` timeout errors, real read timeout, and local/peer addr.
+    let accept_t = thread::spawn(move || {
+        let (peer, peer_addr) = listener.accept().unwrap();
+        assert_eq!(peer.local_addr().unwrap(), vaddr);
+        assert_eq!(peer.peer_addr().unwrap(), peer_addr);
+        thread::sleep(Duration::from_millis(120));
+        drop(peer);
+    });
+    let mut client = VsockStream::connect(vaddr).unwrap();
+    assert_eq!(client.peer_addr().unwrap(), vaddr);
+    assert_eq!(
+        client
+            .set_read_timeout(Some(Duration::ZERO))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        client
+            .set_write_timeout(Some(Duration::ZERO))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    client
+        .set_read_timeout(Some(Duration::from_millis(30)))
+        .unwrap();
+    let err = client.read(&mut [0u8; 8]).unwrap_err();
+    assert!(
+        matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        "unexpected timeout error: {err:?}"
+    );
+    accept_t.join().unwrap();
+
+    // 2. `vsock::serve` -> Unix socket with `prepend` + `prepend_to_client`,
+    //    `max_bytes`, `close`, and `Handle::stop` escalating `drain(None)`.
+    let dir = SocketDir::new("vsock", "unix");
+    let unix_path = dir.join("backend.sock");
+    let unix_srv = UnixListener::bind(&unix_path).unwrap();
+    let unix_path_bg = unix_path.clone();
+    thread::spawn(move || {
+        if let Ok((stream, _)) = unix_srv.accept() {
+            shout(stream);
+        }
+    });
+
+    let Some(v_listener) = bind_loopback_vsock() else {
+        return;
+    };
+    let serve_addr = v_listener.local_addr().unwrap();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let (held_tx, held_rx) = mpsc::channel();
+    let serving = vsock::serve(
+        v_listener,
+        Config::new().max_connections(16),
+        move |connection| {
+            let id = connection.number();
+            let ended_tx = ended_tx.clone();
+            match id {
+                1 => {
+                    let dest = UnixStream::connect(&unix_path_bg).unwrap();
+                    connection
+                        .prepend(b"pre:")
+                        .prepend_to_client(b"HEAD:")
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(dest);
+                }
+                2 => {
+                    let (dest, peer) = UnixStream::pair().unwrap();
+                    let _ = held_tx.send(peer);
+                    connection
+                        .max_bytes(5)
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(dest);
+                }
+                _ => {
+                    let (dest, peer) = UnixStream::pair().unwrap();
+                    let _ = held_tx.send(peer);
+                    connection
+                        .on_end(move |e| {
+                            let _ = ended_tx.send((id, e));
+                        })
+                        .join(dest);
+                }
+            }
+        },
+    )
+    .unwrap();
+    let handle = serving.handle();
+
+    // Conn 1: vsock <-> Unix with symmetric prepends
+    let mut c1 = VsockStream::connect(serve_addr).unwrap();
+    c1.write_all(b"body").unwrap();
+    c1.shutdown(Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    c1.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply, "HEAD:PRE:BODY!");
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (id, e.reason, e.sent, e.received),
+        (1, EndReason::Eof, 8, 14)
+    );
+
+    // Conn 2: `max_bytes(5)`
+    let mut c2 = VsockStream::connect(serve_addr).unwrap();
+    let mut p2 = held_rx.recv_timeout(PATIENCE).unwrap();
+    c2.write_all(b"0123456789").unwrap();
+    let mut got2 = Vec::new();
+    p2.read_to_end(&mut got2).unwrap();
+    assert_eq!(got2, b"01234");
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!((id, e.reason, e.sent), (2, EndReason::MaxBytes, 5));
+
+    // Conn 3 & 4: close #3, then escalate unbounded drain on #4
+    let _c3 = VsockStream::connect(serve_addr).unwrap();
+    let _p3 = held_rx.recv_timeout(PATIENCE).unwrap();
+    let _c4 = VsockStream::connect(serve_addr).unwrap();
+    let _p4 = held_rx.recv_timeout(PATIENCE).unwrap();
+    serving.close(3);
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!((id, e.reason), (3, EndReason::Closed));
+
+    let draining = thread::spawn(move || serving.drain(None));
+    thread::sleep(Duration::from_millis(25));
+    let started = Instant::now();
+    handle.stop();
+    let stats = draining.join().unwrap();
+    assert!(started.elapsed() < PATIENCE);
+    assert_eq!(stats.active, 0);
+    let (id, e) = ended_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!((id, e.reason), (4, EndReason::Stopped));
+
+    // 3. `Bridge` wiring `VsockStream` <-> `VsockStream`.
+    let Some(vs_a) = bind_loopback_vsock() else {
+        return;
+    };
+    let Some(vs_b) = bind_loopback_vsock() else {
+        return;
+    };
+    let addr_a = vs_a.local_addr().unwrap();
+    let addr_b = vs_b.local_addr().unwrap();
+
+    let server_b = thread::spawn(move || {
+        let (stream, _) = vs_b.accept().unwrap();
+        shout(stream);
+    });
+    let accept_a = thread::spawn(move || vs_a.accept().unwrap().0);
+
+    let mut client_a = VsockStream::connect(addr_a).unwrap();
+    let inside_a = accept_a.join().unwrap();
+    let toward_b = VsockStream::connect(addr_b).unwrap();
+
+    let bridge = Bridge::new(Config::new().max_connections(4)).unwrap();
+    let (b_tx, b_rx) = mpsc::channel();
+    bridge
+        .pair(inside_a, toward_b)
+        .on_end(move |e| {
+            let _ = b_tx.send(e);
+        })
+        .join()
+        .unwrap();
+
+    client_a.write_all(b"vsock-bridge").unwrap();
+    client_a.shutdown(Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    client_a.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply, "VSOCK-BRIDGE!");
+    server_b.join().unwrap();
+    let ended = b_rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(
+        (ended.reason, ended.sent, ended.received),
+        (EndReason::Eof, 12, 13)
+    );
+    assert_eq!(bridge.drain(Some(PATIENCE)).active, 0);
 }

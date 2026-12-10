@@ -453,4 +453,118 @@ mod tests {
         assert_eq!(received, payload);
         assert_eq!(half.bytes, payload.len() as u64);
     }
+
+    #[test]
+    fn fallback_handles_backpressure_mid_flush_budget_and_eof() {
+        let mut pump = Pump::new().unwrap();
+        let (mut src_peer, src) = nonblocking_pair();
+        let (dst, mut dst_peer) = nonblocking_pair();
+
+        // Fill dst's buffer so fallback write hits WouldBlock and spills.
+        let filler = vec![0xA5u8; 64 * 1024];
+        let mut filled = 0usize;
+        while let Ok(n) = (&dst).write(&filler) {
+            filled += n;
+        }
+
+        let payload: Vec<u8> = (0..12 * 1024).map(|i| ((i * 7) % 251) as u8).collect();
+        src_peer.write_all(&payload).unwrap();
+
+        let mut half = Half {
+            no_splice: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            pump.transfer(&mut half, &src, &dst, Some(8 * 1024)),
+            Step::Open { .. }
+        ));
+        assert!(half.has_pending());
+
+        // Drain the filler and flush with a remaining budget that caps mid-pending.
+        let mut sink = vec![0u8; 64 * 1024];
+        let mut drained = 0usize;
+        let mut received = Vec::new();
+        let mut hit_limit = false;
+        while !hit_limit {
+            while let Ok(n) = dst_peer.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+                if drained < filled {
+                    let take = (filled - drained).min(n);
+                    drained += take;
+                    received.extend_from_slice(&sink[take..n]);
+                } else {
+                    received.extend_from_slice(&sink[..n]);
+                }
+            }
+            let remaining = (8 * 1024u64).saturating_sub(half.bytes);
+            if half.has_pending() {
+                if matches!(
+                    Pump::flush(&mut half, &dst, Some(remaining)),
+                    Step::Limit { .. }
+                ) {
+                    hit_limit = true;
+                }
+            } else if matches!(
+                pump.transfer(&mut half, &src, &dst, Some(remaining)),
+                Step::Limit { .. }
+            ) {
+                hit_limit = true;
+            }
+        }
+        drop(dst);
+        dst_peer.set_nonblocking(false).unwrap();
+        while let Ok(n) = dst_peer.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+            if drained < filled {
+                let take = (filled - drained).min(n);
+                drained += take;
+                received.extend_from_slice(&sink[take..n]);
+            } else {
+                received.extend_from_slice(&sink[..n]);
+            }
+        }
+        assert_eq!(half.bytes, 8 * 1024);
+        assert_eq!(received, &payload[..8 * 1024]);
+    }
+
+    #[test]
+    fn broken_destination_drains_shared_pipe_cleanly_for_next_connection() {
+        let mut pump = Pump::new().unwrap();
+
+        // Connection 1: destination peer closed before splice-out -> EPIPE -> Broken.
+        let (mut src1_peer, src1) = nonblocking_pair();
+        let (dst1, dst1_peer) = nonblocking_pair();
+        drop(dst1_peer);
+        src1_peer.write_all(&vec![0xEEu8; 32 * 1024]).unwrap();
+
+        let mut half1 = Half::default();
+        assert_eq!(
+            pump.transfer(&mut half1, &src1, &dst1, None),
+            Step::Broken { written: 0 }
+        );
+
+        // Connection 2 sharing the exact same `Pump` must see zero foreign bytes.
+        let (mut src2_peer, src2) = nonblocking_pair();
+        let (dst2, mut dst2_peer) = nonblocking_pair();
+        let clean = b"CLEAN-STREAM-PAYLOAD";
+        src2_peer.write_all(clean).unwrap();
+        src2_peer.shutdown(Shutdown::Write).unwrap();
+
+        let mut half2 = Half::default();
+        while !half2.eof {
+            assert!(matches!(
+                pump.transfer(&mut half2, &src2, &dst2, None),
+                Step::Open { .. } | Step::Eof { .. }
+            ));
+        }
+        let mut got = Vec::new();
+        dst2_peer.set_nonblocking(false).unwrap();
+        dst2_peer.read_to_end(&mut got).unwrap();
+        assert_eq!(got, clean);
+        assert_eq!(half2.bytes, clean.len() as u64);
+    }
 }
