@@ -394,3 +394,68 @@ fn into_raw(fd: OwnedFd) -> libc::c_int {
     use std::os::fd::IntoRawFd;
     fd.into_raw_fd()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    #[test]
+    fn keepalive_clamps_minimums_and_from_idle_derives_interval() {
+        let clamped = Keepalive::new(Duration::ZERO, Duration::from_millis(500), 0);
+        assert_eq!(clamped.idle, Duration::from_secs(1));
+        assert_eq!(clamped.interval, Duration::from_secs(1));
+        assert_eq!(clamped.count, 1);
+
+        let short = Keepalive::from_idle(Duration::from_millis(200));
+        assert_eq!(short.idle, Duration::from_secs(1));
+        assert_eq!(short.interval, Duration::from_secs(1));
+        assert_eq!(short.count, 3);
+
+        let long = Keepalive::from_idle(Duration::from_secs(90));
+        assert_eq!(long.idle, Duration::from_secs(90));
+        assert_eq!(long.interval, Duration::from_secs(30));
+        assert_eq!(long.count, 3);
+
+        assert_eq!(secs_c_int(Duration::ZERO), 1);
+        assert_eq!(secs_c_int(Duration::MAX), libc::c_int::MAX);
+    }
+
+    #[test]
+    fn sockaddr_round_trips_v4_v6_and_rejects_other_families() {
+        let samples = [
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, u16::MAX)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0x1234, 7)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        ];
+        for addr in samples {
+            let (raw, len) = raw_sockaddr(addr);
+            match addr {
+                SocketAddr::V4(_) => assert_eq!(len as usize, size_of::<libc::sockaddr_in>()),
+                SocketAddr::V6(_) => assert_eq!(len as usize, size_of::<libc::sockaddr_in6>()),
+            }
+            assert_eq!(socket_addr(&raw), Some(addr));
+        }
+
+        // SAFETY: zeroed `sockaddr_storage` is valid POD.
+        let mut other: libc::sockaddr_storage = unsafe { mem::zeroed() };
+        other.ss_family = libc::AF_UNIX as libc::sa_family_t;
+        assert_eq!(socket_addr(&other), None);
+    }
+
+    #[test]
+    fn set_timeout_rejects_zero_and_clamps_sub_microsecond() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let err = set_timeout(a.as_fd(), libc::SO_RCVTIMEO, Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        set_timeout(a.as_fd(), libc::SO_RCVTIMEO, Some(Duration::from_nanos(1))).unwrap();
+        set_timeout(a.as_fd(), libc::SO_RCVTIMEO, None).unwrap();
+        // Verify clamping helper does not overflow at `u64::MAX`.
+        assert_eq!(clamp_timeval_field::<i32>(u64::MAX), i32::MAX);
+        assert_eq!(clamp_timeval_field::<i64>(u64::MAX), i64::MAX);
+    }
+}

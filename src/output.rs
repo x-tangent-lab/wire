@@ -248,3 +248,42 @@ fn json_escape(input: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_escape_handles_special_and_all_control_characters() {
+        assert_eq!(json_escape("plain-utf8-é"), "plain-utf8-é");
+        assert_eq!(
+            json_escape("\"\\/\n\r\t\x00\x08\x1f"),
+            "\\\"\\\\/\\n\\r\\t\\u0000\\u0008\\u001f"
+        );
+        for code in 0u8..0x20 {
+            let escaped = json_escape(&String::from(code as char));
+            assert!(
+                !escaped.bytes().any(|b| b < 0x20),
+                "unescaped control byte {code:#x}: {escaped}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_dropped_and_quiet_output_behave_consistently() {
+        assert_eq!(format_dropped(false, 1), "dropped 1 line");
+        assert_eq!(format_dropped(false, 42), "dropped 42 lines");
+        assert_eq!(format_dropped(true, 1), r#"{"event":"dropped","count":1}"#);
+        assert_eq!(
+            format_dropped(true, 42),
+            r#"{"event":"dropped","count":42}"#
+        );
+
+        let quiet = Output::new(true, true).unwrap();
+        quiet.listening("127.0.0.1:0");
+        quiet.joined("127.0.0.1:0", 1);
+        quiet.ended("127.0.0.1:0", 1, 10, 20);
+        quiet.reloaded();
+        quiet.finish();
+    }
+}
