@@ -230,8 +230,8 @@ pub(crate) fn set_timeout(
         }
         Some(d) => {
             let mut tv = libc::timeval {
-                tv_sec: libc::time_t::try_from(d.as_secs()).unwrap_or(libc::time_t::MAX),
-                tv_usec: libc::suseconds_t::from(d.subsec_micros()),
+                tv_sec: clamp_timeval_field(d.as_secs()),
+                tv_usec: clamp_timeval_field(u64::from(d.subsec_micros())),
             };
             if tv.tv_sec == 0 && tv.tv_usec == 0 {
                 tv.tv_usec = 1;
@@ -368,6 +368,26 @@ fn domain_of(addr: SocketAddr) -> libc::c_int {
 
 fn secs_c_int(d: Duration) -> libc::c_int {
     d.as_secs().clamp(1, libc::c_int::MAX as u64) as libc::c_int
+}
+
+trait TimevalField: Copy {
+    fn from_u64_clamped(value: u64) -> Self;
+}
+
+impl TimevalField for i32 {
+    fn from_u64_clamped(value: u64) -> Self {
+        i32::try_from(value).unwrap_or(i32::MAX)
+    }
+}
+
+impl TimevalField for i64 {
+    fn from_u64_clamped(value: u64) -> Self {
+        i64::try_from(value).unwrap_or(i64::MAX)
+    }
+}
+
+fn clamp_timeval_field<T: TimevalField>(value: u64) -> T {
+    T::from_u64_clamped(value)
 }
 
 fn into_raw(fd: OwnedFd) -> libc::c_int {

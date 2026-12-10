@@ -11,14 +11,21 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 
+use support::SocketDir;
 use trial::Trial;
 
+mod support;
 mod trial;
+
+fn sock_dir(name: &str) -> SocketDir {
+    SocketDir::new("cmd", name)
+}
 
 /// Starts the command on a TOML file that holds this text, followed by extra
 /// CLI arguments.
 fn start(name: &str, text: &str, args: &[&str]) -> Trial {
-    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("command-{name}.toml"));
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("command-{}-{name}.toml", std::process::id()));
     fs::write(&file, text).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_wire"));
     trial::start(command.arg("-c").arg(&file).args(args)).unwrap()
@@ -154,7 +161,7 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
 #[test]
 fn supports_json_config_unset_bare_overrides_and_meta_flags() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let json = dir.join("command-meta.json");
+    let json = dir.join(format!("command-meta-{}.json", std::process::id()));
     fs::write(
         &json,
         r#"{
@@ -217,8 +224,8 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
     let taken = holder.local_addr().unwrap();
     let free = "[forwards.free]\nlisten = \"127.0.0.1:0\"";
     let to = "to = \"127.0.0.1:9\"";
-    let never_created = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-never-created.sock");
-    let _ = fs::remove_file(&never_created);
+    let folder = sock_dir("bad");
+    let never_created = folder.join("never.sock");
 
     for (name, text, said) in [
         ("key", format!("{free}\n{to}\nmax = 3\n"), "`max`"),
@@ -338,9 +345,7 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
 /// the file. A socket left after a `SIGKILL` is replaced by the next run.
 #[test]
 fn either_end_of_a_forward_may_be_a_unix_socket() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-unix");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("unix");
     let (inside, outside) = (folder.join("in.sock"), folder.join("out.sock"));
 
     let (to, _serving) = shout_once();
@@ -422,9 +427,7 @@ fn either_end_of_a_forward_may_be_a_unix_socket() {
 /// byte counts, removes Unix socket files it created, and exits with 0.
 #[test]
 fn sigterm_ends_connections_removes_sockets_and_exits_zero() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-sigterm");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("sigterm");
     let sock = folder.join("in.sock");
 
     // Server that reads one message, replies, and holds the connection open.
@@ -611,7 +614,8 @@ fn sighup_reloads_config_file_and_survives_invalid_reload() {
     let drop_addr = free_addr();
     let extra_addr = free_addr();
 
-    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-sighup.toml");
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("command-sighup-{}.toml", std::process::id()));
     fs::write(
         &file,
         format!(
@@ -708,9 +712,7 @@ fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
 
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-control");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("ctl");
     let ctl_path = folder.join("wire.ctl");
 
     let backend = tagged_server("CTL");
@@ -864,9 +866,7 @@ fn control_forwards_survive_sighup_reload_and_support_drain() {
     use std::io::BufReader;
     use std::sync::{Arc, Barrier};
 
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-control-sighup");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("ctl-hup");
     let cfg_path = folder.join("forward.toml");
     let ctl_path = folder.join("wire.ctl");
 
@@ -1034,9 +1034,7 @@ fn control_socket_survives_adversarial_clients_and_churn() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-control-stress");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("ctl-str");
     let ctl_path = folder.join("wire.ctl");
 
     let tcp_backend = tagged_server("CHURN");
@@ -1274,9 +1272,7 @@ fn shortened_cli_flags_and_f_prefix_work_end_to_end() {
     assert_eq!(forward.ended().unwrap().0, Some(0));
 
     // 3. Config override using `--f.<name>.to=...` plus a Unix forward via `-l`/`--mode`.
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-short-flags");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("short");
     let cfg_path = folder.join("forward.toml");
     let sock_path = folder.join("short.sock");
     fs::write(
@@ -1337,9 +1333,7 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-stalled-stdout");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("stalled");
     let backend_sock = folder.join("backend.sock");
     let listen_sock1 = folder.join("in1.sock");
     let listen_sock2 = folder.join("in2.sock");
@@ -1531,9 +1525,7 @@ fn stalled_stdout_never_freezes_forwarding_and_reports_drops() {
 fn sighup_preserves_forward_on_occupied_move_and_allows_renames() {
     use std::io::{BufRead, BufReader};
 
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-reload-edge");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("reload");
     let cfg_path = folder.join("forward.toml");
     let ctl_path = folder.join("wire.ctl");
 
@@ -1665,9 +1657,7 @@ fn drains_never_block_control_clients_or_second_signal_escalation() {
     });
 
     // 1. `drop default drain=6s` must not block another client's `list` or `SIGTERM`.
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-nonblock-drain");
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = sock_dir("drain");
     let ctl_path = folder.join("wire.ctl");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wire"));

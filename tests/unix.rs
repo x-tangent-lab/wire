@@ -1,26 +1,23 @@
 //! Each test serves a real Unix socket in a folder of its own, or joins a
 //! connection to one.
 
-use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use support::SocketDir;
 use wire::{Config, tcp, unix};
+
+mod support;
 
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// An empty folder for the sockets of one test.
-fn folder(name: &str) -> PathBuf {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("unix-{name}"));
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
-    folder
+fn folder(name: &str) -> SocketDir {
+    SocketDir::new("unix", name)
 }
 
 /// Serves one connection as a server that answers only once its client has

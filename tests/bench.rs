@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use support::SocketDir;
 use wire::{Config, tcp, udp, unix, vsock};
+
+mod support;
 
 fn rss_kib(pid: &str) -> u64 {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
@@ -166,8 +169,8 @@ fn bench_unix_and_vsock_throughput() {
     let chunk = vec![0x33u8; 256 * 1024];
 
     // Unix -> TCP (512 MiB)
-    let sock_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("bench-unix.sock");
-    let _ = fs::remove_file(&sock_path);
+    let dir = SocketDir::new("bench", "unix");
+    let sock_path = dir.join("in.sock");
     let ulistener = UnixListener::bind(&sock_path).unwrap();
     let userving = unix::serve(ulistener, Config::new().max_connections(16), move |conn| {
         if let Ok(dest) = TcpStream::connect(sink) {
