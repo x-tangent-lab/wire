@@ -6,7 +6,7 @@ These are the owner's rules. They come before any preference of yours.
 
 - Every piece of logic, every definition and every statement in a document lives in exactly one place: the right one. Never duplicate. When something is needed twice, it moves to a shared place, or one side depends on the other.
 - No dead code: no prototypes, reference copies, commented-out code or unused paths.
-- The spec of the crate is `SPEC.md`: what it does, what was decided and by whom, what is not built and what is open. A change to what the crate does changes it too, in the same pull request.
+- The spec of the crate is `docs/spec.md` (with architecture decision records in `docs/adr/`): what it does, what was decided and by whom, what is not built and what is open. A change to what the crate does changes it too, in the same pull request.
 
 ## A library and a command, with a scope
 
