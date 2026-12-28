@@ -8,7 +8,7 @@ This describes the crate on 10 December 2026.
 
 - It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the datagrams of UDP, plus standalone bridging of already-open stream pairs via `Bridge`.
 - It has the same notions for all of them: a connection, a synchronous decision function of the caller, a concurrency limit, per-connection transport controls (`idle`, `max_duration`, `max_bytes`, `keepalive`), live atomic counters (`Stats`), graceful draining (`drain`), and immediate stop on `Drop`.
-- It serves a socket that it is given, in whatever network that socket lives, on an `epoll` loop of its own.
+- It serves a socket that it is given, in whatever network that socket lives, on a single event loop of its own (`epoll` on Linux, `kqueue` on macOS).
 - It is a library, and an optional command (`--features command`) that does the plain case from configuration files, environment variables, and CLI arguments via `clic` 2.0.
 - It does not open the other connection or decide where it leads in the library. The caller's function does.
 - It does not parse protocols, terminate TLS, or rewrite what a connection carries.
@@ -21,8 +21,8 @@ This describes the crate on 10 December 2026.
 ### Serving a socket & `Bridge`
 
 - The caller opens the socket and gives it with a `Config` (`max_connections`, optional `idle`, optional `on_event` hook): `TcpListener`, `UnixListener`, `vsock::VsockListener`, or `UdpSocket` (optionally bound with `SO_REUSEPORT` via `tcp::bind_reuseport` / `udp::bind_reuseport`), or creates a listener-less `Bridge::new(Config)`.
-- Serving starts one `epoll` loop thread owning the socket and all joined connections, and returns a `Serving` handle at once.
-- Every watched socket is non-blocking; an `eventfd` wakes the loop for queued handoffs, single-connection closes, graceful drain, and immediate stop.
+- Serving starts one event-loop thread (`epoll` on Linux, `kqueue` on macOS) owning the socket and all joined connections, and returns a `Serving` handle at once.
+- Every watched socket is non-blocking; a wake descriptor (`eventfd` on Linux, non-blocking `CLOEXEC` self-pipe on macOS) interrupts the loop for queued handoffs, single-connection closes, graceful drain, and immediate stop.
 - Each new connection runs the caller's synchronous decision function on an auto-scaling cached worker pool (`src/workers.rs`). Warm threads are reused under traffic, scaled up on demand without head-of-line blocking, catch panics (emitting `Event::DecisionPanicked` while recovering the slot and keeping the worker warm), and retire after 5 seconds idle.
 - `Serving::handle()` and `Bridge::handle()` return a clonable, thread-safe `Handle` (`stats()`, `close(number)`, `stop()`) to observe counters, evict connections, or escalate an in-progress `drain` to an immediate stop from another thread.
 - `Serving::stats()` and `Bridge::stats()` return live `#[non_exhaustive]` atomic snapshots (`active`, `accepted`, `joined`, `sent`, `received`).
@@ -37,7 +37,7 @@ This describes the crate on 10 December 2026.
 - `prepend` attaches already-read bytes to send to the destination first before unread bytes follow; `prepend_to_client` (and `Pair::prepend_to_a`) attaches bytes to send non-blockingly back to the client first.
 - Per-connection controls: `idle(Option<Duration>)` overrides the server's quiet time, `max_duration(Duration)` sets a hard lifetime ceiling even while traffic flows, `max_bytes(u64)` caps cumulative bytes across both directions, and `keepalive(Keepalive)` enables `SO_KEEPALIVE` / `TCP_KEEPIDLE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT` on any TCP end of the pair.
 - Joining clears pre-join read/write timeouts, sets `TCP_NODELAY` on TCP sockets, applies optional keepalive, switches both ends to non-blocking mode, and hands the pair to the shared `PairPool` (`src/bridge.rs`).
-- Bytes transfer via Linux `splice(2)` through one reusable non-blocking pipe per `epoll` loop (zero userspace copies on the normal path), spilling unwritten remainders into a per-direction pending buffer on backpressure and falling back to `read`/`write` if the kernel rejects `splice`.
+- Bytes transfer via Linux `splice(2)` through one reusable non-blocking pipe per `epoll` loop (zero userspace copies on the normal path, spilling unwritten remainders into a per-direction pending buffer on backpressure and falling back to `read`/`write` if the kernel rejects `splice`), or via the shared scratch buffer directly on macOS.
 - `max_bytes` caps each splice/write chunk to the remaining budget so cumulative bytes never exceed the limit.
 - Half-close propagates cleanly (`Shutdown::Write` on EOF); sockets with no wanted `IN`/`OUT` events are removed from `epoll` so half-closed sockets never spin on `EPOLLHUP`.
 - `Bridge::pair(a, b)` / `Bridge::join(a, b)` wire any two already-open `Stream`s without a listener, returning `Ok(number)` on handoff or `Err(JoinError<A, B>)` (carrying `JoinErrorKind::Full` or `Closed` plus both untouched streams via `into_streams()`).
@@ -50,7 +50,7 @@ This describes the crate on 10 December 2026.
 ### UDP (`udp`)
 
 - Sessions are keyed by `(sender, local_ip)` with `IP_PKTINFO` / `IPV6_RECVPKTINFO`.
-- Incoming datagrams on the served socket are pulled in pre-allocated batches of up to 16 per `recvmmsg(2)` syscall, and replies from destination sockets are received via `recvmmsg(2)` and coalesced across ready sessions into `sendmmsg(2)` batches with per-message `IP_PKTINFO`/`IPV6_RECVPKTINFO` (`src/datagram.rs`).
+- Incoming datagrams on the served socket are pulled in pre-allocated batches of up to 16 (`recvmmsg(2)` on Linux, non-blocking `recvmsg(2)` loop on macOS), and replies from destination sockets are received and sent back in batches (`recvmmsg(2)`/`sendmmsg(2)` on Linux, `recv(2)`/`sendmsg(2)` on macOS) with per-message `IP_PKTINFO`/`IPV6_RECVPKTINFO` (`crates/wire/src/datagram.rs`).
 - `udp::Connection` exposes `number()`, `from()`, `to()`, `first()`, `idle(Duration)`, `max_duration(Duration)`, `max_bytes(u64)`, `on_end(...)`, and `join(UdpSocket)`.
 - Up to 64 pre-join datagrams are buffered and flushed on the `epoll` thread in exact arrival order before live datagrams enter `State::Open`.
 - Asynchronous ICMP errors (`ConnectionRefused`, `HostUnreachable`, `NetworkUnreachable`, `EMSGSIZE`) are ignored on receive and retried once on send.
@@ -60,7 +60,7 @@ This describes the crate on 10 December 2026.
 
 - `tcp::{serve, bind_reuseport, connect_from, Connection}`
 - `unix::{serve, Connection}`
-- `vsock::{serve, Addr, ParseAddrError, VsockListener, VsockStream, Connection, CID_ANY, CID_HYPERVISOR, CID_LOCAL, CID_HOST, PORT_ANY}`
+- `vsock::{serve, Addr, ParseAddrError, VsockListener, VsockStream, Connection, CID_ANY, CID_HYPERVISOR, CID_LOCAL, CID_HOST, PORT_ANY}` (Linux only; `#[cfg(target_os = "linux")]`)
 - `udp::{serve, bind_reuseport, connect_from, Connection}`
 - Root exports: `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Keepalive`, `Bridge`, `Pair`, `JoinError`, `JoinErrorKind`, `Connection`, `Stream`.
 - Default build (`default = []`) is library-only, depending on `libc` and `rustix` alone. Optional feature `command` builds the `wire` binary using `x-tangent-lab-clic` (zero-`serde`) with a built-in zero-dependency duration parser.
@@ -114,7 +114,8 @@ Root command driven by `clic` 2.0 (`#[derive(Clic)]`, `overrides = "both"`).
 - `crates/wire/src/idle.rs`: shared lazy-repush min-heap (`Deadlines`) tracking per-connection `(idle, max_duration)` expirations and `epoll` timeouts.
 - `crates/wire/src/workers.rs`: auto-scaling, idle-expiring cached thread pool for callers' synchronous decision functions with panic recovery and `Event` reporting.
 - `crates/wire/src/copy.rs`: shared-pipe `splice(2)` transfer engine with backpressure spill buffers, `read`/`write` fallback, and exact `max_bytes` capping.
-- `crates/wire/src/socket.rs`: Linux socket helpers (`Keepalive`, `SO_REUSEPORT` bind, outbound `source` bind + timed non-blocking connect, `dup_cloexec`, shared `sockaddr` conversions).
+- `crates/wire/src/poller.rs`: thin non-blocking readiness poller over Linux `epoll(7)` and macOS `kqueue(2)`.
+- `crates/wire/src/socket.rs`: Unix socket helpers (`Keepalive`, `SO_REUSEPORT` bind, outbound `source` bind + timed non-blocking connect, `dup_cloexec`/pipe helpers, shared `sockaddr` conversions).
 - `crates/wire/src/bridge.rs`: shared `epoll` + `splice(2)` `PairPool` and public standalone `Bridge` / `Pair` / `JoinError` / `JoinErrorKind`.
 - `crates/wire/src/stream.rs`: single-`epoll` stream server shared by TCP, Unix, and vsock, delegating joined pairs to `PairPool`.
 - `crates/wire/src/tcp.rs`: TCP facade (`Connection`, `bind_reuseport`, `connect_from`, `serve`).

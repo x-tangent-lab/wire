@@ -22,8 +22,8 @@ const LOOPBACK: &str = "127.0.0.1";
 
 /// One more address of the loopback, used by one test: the tests run at
 /// once, and a port that this test frees may be taken by another at
-/// [`LOOPBACK`], but not at this one.
-const ONLY_ONE_SERVED_HERE: &str = "127.0.0.2";
+/// [`LOOPBACK`], but not at this one (on macOS, falls back to `127.0.0.1`).
+const ONLY_ONE_SERVED_HERE: &str = support::ALT_LOOPBACK_STR;
 
 /// Serves a free port of this address with `each`, and returns the address
 /// of that port.
@@ -517,7 +517,7 @@ fn per_connection_limits_keepalive_and_stats() {
                 return;
             }
             let dest = tcp::connect_from(
-                IpAddr::V4([127, 0, 0, 2].into()),
+                IpAddr::V4(support::ALT_LOOPBACK.into()),
                 SocketAddr::from(([127, 0, 0, 1], port)),
                 PATIENCE,
             )
@@ -568,7 +568,7 @@ fn per_connection_limits_keepalive_and_stats() {
     );
     assert_eq!(
         peer_rx.recv_timeout(PATIENCE),
-        Ok(IpAddr::V4([127, 0, 0, 2].into()))
+        Ok(IpAddr::V4(support::ALT_LOOPBACK.into()))
     );
 
     // 2. Per-connection max_duration ends actively chatting connection.
@@ -1189,8 +1189,8 @@ fn connect_from_binds_source_ip_and_rejects_family_mismatch() {
     let err = tcp::connect_from(IpAddr::V4(Ipv4Addr::LOCALHOST), v6_addr, PATIENCE).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::AddrNotAvailable);
 
-    // Explicit IPv4 source `127.0.0.2` is observed by the server.
-    let source_v4 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    // Explicit IPv4 source (`127.0.0.2` on Linux, `127.0.0.1` on macOS) is observed by the server.
+    let source_v4 = IpAddr::V4(Ipv4Addr::from(support::ALT_LOOPBACK));
     let client_v4 = tcp::connect_from(source_v4, v4_addr, PATIENCE).unwrap();
     let (_, seen_v4) = v4_server.accept().unwrap();
     assert_eq!(seen_v4.ip(), source_v4);

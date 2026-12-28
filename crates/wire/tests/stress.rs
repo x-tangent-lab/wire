@@ -4,7 +4,6 @@
 //! callers' decision functions, high connection churn under long idle
 //! timeouts, and repeated `drop`/`drain` under continuous load.
 
-use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -24,17 +23,11 @@ const PATIENCE: Duration = Duration::from_secs(10);
 static PROCESS_LOCK: RwLock<()> = RwLock::new(());
 
 fn open_fds() -> usize {
-    fs::read_dir("/proc/self/fd").unwrap().count()
+    support::open_fds()
 }
 
 fn thread_count() -> usize {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Threads:") {
-            return rest.trim().parse().unwrap();
-        }
-    }
-    panic!("Threads line missing from /proc/self/status");
+    support::thread_count(None)
 }
 
 /// Sets `SO_LINGER(on=1, linger=0)` so dropping the socket sends an immediate
@@ -616,17 +609,7 @@ fn repeated_drop_and_drain_under_fire_never_hang() {
 }
 
 fn rss_kib() -> u64 {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        }
-    }
-    0
+    support::rss_kib(None)
 }
 
 struct Rng(u64);

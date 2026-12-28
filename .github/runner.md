@@ -1,8 +1,8 @@
 # CI Runner Configuration
 
-Linux CI runs on GitHub-hosted `ubuntu-latest` using a pinned, SHA-256-verified public `cimple` release binary ([`.github/actions/install-cimple/action.yml`](actions/install-cimple/action.yml)) to execute [`ci.cimple`](../ci.cimple) (`--base <pull_request.base.sha>` with `fetch-depth: 2` on pull requests, and `--everything` on pushes to `main` and release tags).
+Linux CI runs on GitHub-hosted `ubuntu-latest` using a pinned, SHA-256-verified public `cimple` release binary ([`.github/actions/install-cimple/action.yml`](actions/install-cimple/action.yml)) to execute [`ci.cimple`](../ci.cimple) (`--base <pull_request.base.sha>` with `fetch-depth: 2` on pull requests, and `--everything` on pushes to `main` and release tags). macOS CI runs on GitHub-hosted `macos-latest` to verify `kqueue`, self-pipe wakeups/signals, `recvmsg`/`sendmsg` `IP_PKTINFO` UDP forwarding, CLI lifecycle, and release binaries on real macOS.
 
-When the runner kernel provides `vsock_loopback`, CI loads it and sets `REQUIRE_VSOCK=1` so full loopback `AF_VSOCK` tests are enforced; when a hosted kernel omits the module, `AF_VSOCK` address-parsing tests still run while loopback binds skip cleanly.
+When the Linux runner kernel provides `vsock_loopback`, CI loads it and sets `REQUIRE_VSOCK=1` so full loopback `AF_VSOCK` tests are enforced; when a hosted kernel omits the module, `AF_VSOCK` address-parsing tests still run while loopback binds skip cleanly.
 
 ## Security boundary
 
