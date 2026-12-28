@@ -1,100 +1,177 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" width="880" height="300" role="img" aria-labelledby="title desc">
-  <title id="title">wire architecture</title>
-  <desc id="desc">TCP, Unix, Linux AF_VSOCK, UDP (IP_PKTINFO), and standalone Bridge streams pass through synchronous cached decision workers and per-connection controls into a single-thread epoll/kqueue data plane with Linux splice(2) and batched UDP I/O, exposed as a minimal Rust library and an optional clic-powered CLI daemon.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-labelledby="title desc">
+  <title id="title">wire control plane and single-loop data plane architecture</title>
+  <desc id="desc">Listeners for TCP, Unix, Linux AF_VSOCK, and UDP accept connections on a blocking control plane of cached decision workers for inspection and limits, then hand off joined socket pairs to a single-thread non-blocking epoll/splice or kqueue event loop for bidirectional cross-transport byte copying.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.8" fill="#e2e8f0"/>
+    </pattern>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/>
     </marker>
-    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <marker id="arr-sky" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0284c7"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0d9488"/>
     </marker>
-    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4f46e5"/>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#d97706"/>
     </marker>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }
-      .kicker { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; }
-      .h2 { font-size: 13px; font-weight: 700; fill: #0f172a; }
-      .body { font-size: 11px; fill: #475569; }
-      .code { font-size: 10.5px; fill: #334155; }
-      .foot { font-size: 10.5px; fill: #475569; }
+      .kicker { font-size: 9.5px; font-weight: 700; letter-spacing: 0.08em; }
+      .title { font-size: 11.8px; font-weight: 700; fill: #0f172a; }
+      .sub { font-size: 9.6px; fill: #475569; }
+      .code { font-size: 9.3px; fill: #1e293b; }
+      .edge { font-size: 8.5px; font-weight: 600; }
+      .foot { font-size: 10.2px; fill: #475569; }
     </style>
   </defs>
 
-  <!-- Container card -->
-  <rect x="1" y="1" width="878" height="298" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <!-- Outer card -->
+  <rect x="1" y="1" width="918" height="398" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="2" y="2" width="916" height="358" rx="13" fill="url(#dots)" opacity="0.65"/>
 
-  <!-- Top bar: Transports -->
-  <rect x="24" y="20" width="832" height="44" rx="9" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.2"/>
-  <text x="42" y="46" class="sans kicker" fill="#3730a3">TRANSPORTS</text>
-  <line x1="146" y1="30" x2="146" y2="54" stroke="#c7d2fe" stroke-width="1.2"/>
-  <text x="232" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">TCP</tspan> / <tspan font-weight="700">Unix</tspan></text>
-  <text x="322" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
-  <text x="412" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">AF_VSOCK</tspan> (Linux)</text>
-  <text x="506" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
-  <text x="596" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">UDP</tspan> (PKTINFO)</text>
-  <text x="686" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
-  <text x="768" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">Bridge</tspan> (pairs)</text>
+  <!-- LEFT COLUMN: Incoming Sockets -->
+  <text x="24" y="30" class="sans kicker" fill="#475569">INCOMING SOCKETS</text>
+  <rect x="24" y="42" width="144" height="222" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
 
-  <!-- Drop arrows -->
-  <line x1="150" y1="64" x2="150" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
-  <line x1="440" y1="64" x2="440" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
-  <line x1="730" y1="64" x2="730" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
+  <rect x="36" y="56" width="120" height="34" rx="7" fill="#f0f9ff" stroke="#7dd3fc"/>
+  <text x="96" y="72" text-anchor="middle" class="mono title" style="font-size:10.5px;fill:#0369a1">TcpListener</text>
+  <text x="96" y="84" text-anchor="middle" class="mono sub" style="font-size:8.3px;fill:#0284c7">SO_REUSEPORT</text>
 
-  <!-- Column 1: Control Plane -->
-  <text x="24" y="102" class="sans kicker" fill="#64748b">CONTROL PLANE</text>
+  <rect x="36" y="98" width="120" height="32" rx="7" fill="#f0f9ff" stroke="#7dd3fc"/>
+  <text x="96" y="118" text-anchor="middle" class="mono title" style="font-size:10.5px;fill:#0369a1">UnixListener</text>
 
-  <rect x="24" y="112" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="38" y="132" class="sans h2" style="font-size:11.5px">Decision Workers</text>
-  <text x="258" y="132" text-anchor="end" class="mono code" style="font-size:9.5px;fill:#64748b">cached · isolated</text>
+  <rect x="36" y="138" width="120" height="34" rx="7" fill="#f0f9ff" stroke="#7dd3fc"/>
+  <text x="96" y="154" text-anchor="middle" class="mono title" style="font-size:10.5px;fill:#0369a1">VsockListener</text>
+  <text x="96" y="166" text-anchor="middle" class="mono sub" style="font-size:8.3px;fill:#0284c7">AF_VSOCK (Linux)</text>
 
-  <rect x="24" y="150" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="38" y="170" class="sans h2" style="font-size:11.5px">Pre-Join Inspect</text>
-  <text x="258" y="170" text-anchor="end" class="mono code" style="font-size:9.5px;fill:#64748b">prepend · first()</text>
+  <rect x="36" y="180" width="120" height="34" rx="7" fill="#f0f9ff" stroke="#7dd3fc"/>
+  <text x="96" y="196" text-anchor="middle" class="mono title" style="font-size:10.5px;fill:#0369a1">UdpSocket</text>
+  <text x="96" y="208" text-anchor="middle" class="mono sub" style="font-size:8.3px;fill:#0284c7">IP_PKTINFO sessions</text>
 
-  <rect x="24" y="188" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="38" y="208" class="sans h2" style="font-size:11.5px">Limits &amp; Keepalive</text>
-  <text x="258" y="208" text-anchor="end" class="mono code" style="font-size:9.5px;fill:#64748b">idle · ttl · cap</text>
+  <text x="96" y="248" text-anchor="middle" class="mono sub" style="font-size:8.4px;fill:#64748b">accept() / first dgram</text>
 
-  <rect x="24" y="226" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="38" y="246" class="sans h2" style="font-size:11.5px">Control Handle</text>
-  <text x="258" y="246" text-anchor="end" class="mono code" style="font-size:9.5px;fill:#64748b">drain · close · stop</text>
+  <!-- Bridge direct entry box bottom-left -->
+  <rect x="24" y="278" width="144" height="66" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="4 3"/>
+  <text x="96" y="298" text-anchor="middle" class="mono title" style="font-size:10.5px;fill:#334155">Bridge</text>
+  <text x="96" y="314" text-anchor="middle" class="sans sub" style="font-size:8.9px">Join already-open</text>
+  <text x="96" y="328" text-anchor="middle" class="mono sub" style="font-size:8.7px;fill:#0284c7">Stream ↔ Stream</text>
 
-  <!-- Arrow 1 -> 2 -->
-  <line x1="274" y1="185" x2="306" y2="185" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <!-- Arrow Listeners -> Top Control Plane -->
+  <line x1="168" y1="96" x2="204" y2="96" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arr-sky)"/>
+  <!-- Arrow Bridge -> Bottom Data Plane -->
+  <line x1="168" y1="311" x2="204" y2="311" stroke="#475569" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-slate)"/>
 
-  <!-- Column 2: Event-Loop Data Plane -->
-  <text x="312" y="102" class="sans kicker" fill="#0f766e">EVENT-LOOP DATA PLANE</text>
-  <rect x="312" y="112" width="256" height="146" rx="10" fill="#f0fdfa" stroke="#2dd4bf" stroke-width="1.5"/>
+  <!-- TOP HORIZONTAL LANE: CONTROL PLANE -->
+  <text x="212" y="30" class="sans kicker" fill="#b45309">CONTROL PLANE — CACHED DECISION WORKERS (BLOCKING &amp; PANIC-ISOLATED)</text>
+  <rect x="212" y="42" width="522" height="102" rx="11" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
 
-  <rect x="326" y="126" width="228" height="52" rx="7" fill="#ffffff" stroke="#99f6e4"/>
-  <text x="340" y="146" class="sans h2" style="font-size:12px">Poller &amp; Transfer Pump</text>
-  <text x="340" y="164" class="mono code" style="font-size:9.5px;fill:#0f766e">Linux: epoll · splice · recvmmsg</text>
+  <!-- Step 1: Inspect & Prepend -->
+  <rect x="224" y="56" width="160" height="74" rx="8" fill="#ffffff" stroke="#fcd34d"/>
+  <text x="236" y="75" class="sans title" style="font-size:10.8px;fill:#92400e">1. Inspect &amp; Sniff</text>
+  <text x="236" y="92" class="mono code" style="font-size:8.8px;fill:#78350f">client() · first()</text>
+  <text x="236" y="106" class="mono code" style="font-size:8.8px;fill:#78350f">prepend(bytes)</text>
+  <text x="236" y="120" class="sans sub" style="font-size:8.5px;fill:#b45309">Drop without join → close</text>
 
-  <line x1="440" y1="178" x2="440" y2="192" stroke="#0d9488" stroke-width="1.5" marker-end="url(#arrow-accent)"/>
+  <line x1="384" y1="93" x2="402" y2="93" stroke="#d97706" stroke-width="1.5" marker-end="url(#arr-amber)"/>
 
-  <rect x="326" y="195" width="228" height="50" rx="7" fill="#ffffff" stroke="#99f6e4"/>
-  <text x="340" y="215" class="sans h2" style="font-size:12px">PairPool &amp; Deadlines</text>
-  <text x="340" y="233" class="mono code" style="font-size:9.5px;fill:#475569">macOS: kqueue · recvmsg/sendmsg</text>
+  <!-- Step 2: Limits & Dial -->
+  <rect x="408" y="56" width="164" height="74" rx="8" fill="#ffffff" stroke="#fcd34d"/>
+  <text x="420" y="75" class="sans title" style="font-size:10.8px;fill:#92400e">2. Limits &amp; Target</text>
+  <text x="420" y="92" class="mono code" style="font-size:8.8px;fill:#78350f">idle · max_duration</text>
+  <text x="420" y="106" class="mono code" style="font-size:8.8px;fill:#78350f">max_bytes · Keepalive</text>
+  <text x="420" y="120" class="mono code" style="font-size:8.8px;fill:#78350f">on_end(Ended)</text>
 
-  <!-- Arrow 2 -> 3 -->
-  <line x1="570" y1="185" x2="602" y2="185" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="572" y1="93" x2="590" y2="93" stroke="#d97706" stroke-width="1.5" marker-end="url(#arr-amber)"/>
 
-  <!-- Column 3: Surfaces -->
-  <text x="608" y="102" class="sans kicker" fill="#b45309">LIBRARY &amp; COMMAND</text>
+  <!-- Step 3: .join() handoff -->
+  <rect x="596" y="56" width="124" height="74" rx="8" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="658" y="81" text-anchor="middle" class="mono title" style="font-size:11.2px;fill:#92400e">.join(target)</text>
+  <text x="658" y="98" text-anchor="middle" class="sans sub" style="font-size:8.8px;fill:#78350f">sets non-blocking</text>
+  <text x="658" y="112" text-anchor="middle" class="sans sub" style="font-size:8.8px;fill:#78350f">wakes event loop</text>
 
-  <rect x="608" y="112" width="248" height="68" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
-  <text x="624" y="135" class="sans h2" style="font-size:12px">Rust Library (default)</text>
-  <text x="624" y="153" class="mono code" style="font-size:9.5px;fill:#92400e">tcp · unix · vsock · udp · Bridge</text>
-  <text x="624" y="169" class="sans body" style="font-size:10px">Minimal deps: libc + rustix only</text>
+  <!-- Vertical handoff arrow from Control Plane down into Data Plane (with clean spacing) -->
+  <line x1="658" y1="144" x2="658" y2="192" stroke="#0284c7" stroke-width="2" marker-end="url(#arr-sky)"/>
+  <rect x="498" y="153" width="150" height="18" rx="4" fill="#e0f2fe" stroke="#bae6fd" stroke-width="0.8"/>
+  <text x="573" y="165" text-anchor="middle" class="mono edge" fill="#0369a1" style="font-size:8.3px">eventfd / self-pipe wake</text>
 
-  <rect x="608" y="190" width="248" height="68" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
-  <text x="624" y="213" class="sans h2" style="font-size:12px">wire CLI (--features command)</text>
-  <text x="624" y="231" class="mono code" style="font-size:9.5px;fill:#92400e">clic · SIGHUP reload · --control</text>
-  <text x="624" y="247" class="mono code" style="font-size:9.5px;fill:#92400e">SO_REUSEPORT · text/NDJSON · drain</text>
+  <!-- BOTTOM HORIZONTAL LANE: DATA PLANE (kicker clear of vertical arrow) -->
+  <text x="212" y="188" class="sans kicker" fill="#0369a1">DATA PLANE — 1 NON-BLOCKING EVENT LOOP (O(1) THREADS)</text>
+  <rect x="212" y="198" width="522" height="146" rx="11" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.6"/>
 
-  <!-- Footer caption -->
-  <line x1="24" y1="272" x2="856" y2="272" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="440" y="289" text-anchor="middle" class="sans foot">Protocol-agnostic L4 forwarding &amp; stream bridging for Linux and macOS — <tspan class="mono" fill="#0f766e">O(1)</tspan> threads per served socket.</text>
+  <!-- Client FD node -->
+  <rect x="224" y="218" width="90" height="52" rx="8" fill="#ffffff" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="269" y="240" text-anchor="middle" class="mono title" style="font-size:10px;fill:#0c4a6e">Client FD</text>
+  <text x="269" y="255" text-anchor="middle" class="mono sub" style="font-size:8.2px;fill:#0284c7">non-blocking</text>
+
+  <!-- Bidirectional arrows Client <-> Pump -->
+  <line x1="314" y1="237" x2="348" y2="237" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arr-sky)"/>
+  <line x1="348" y1="251" x2="314" y2="251" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+
+  <!-- Wider Central Transfer Pump -->
+  <rect x="354" y="210" width="234" height="72" rx="9" fill="#0c4a6e" stroke="#0284c7" stroke-width="1.4"/>
+  <text x="471" y="230" text-anchor="middle" class="sans title" style="font-size:11px;fill:#ffffff">Zero-Copy Transfer Pump</text>
+  <text x="471" y="248" text-anchor="middle" class="mono code" style="font-size:8.7px;fill:#7dd3fc">Linux: epoll · splice(2) · recvmmsg</text>
+  <text x="471" y="264" text-anchor="middle" class="mono code" style="font-size:8.7px;fill:#cbd5e1">macOS: kqueue · 64 KiB · recvmsg</text>
+
+  <!-- Bidirectional arrows Pump <-> Target -->
+  <line x1="588" y1="237" x2="622" y2="237" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arr-sky)"/>
+  <line x1="622" y1="251" x2="588" y2="251" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+
+  <!-- Target FD node -->
+  <rect x="628" y="218" width="92" height="52" rx="8" fill="#ffffff" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="674" y="240" text-anchor="middle" class="mono title" style="font-size:10px;fill:#0c4a6e">Target FD</text>
+  <text x="674" y="255" text-anchor="middle" class="mono sub" style="font-size:8.2px;fill:#0284c7">non-blocking</text>
+
+  <!-- Internal loop mechanics chips -->
+  <rect x="224" y="294" width="150" height="36" rx="6" fill="#ffffff" stroke="#bae6fd"/>
+  <text x="299" y="310" text-anchor="middle" class="sans title" style="font-size:9.6px;fill:#0369a1">PairPool &amp; Half-Close</text>
+  <text x="299" y="323" text-anchor="middle" class="mono sub" style="font-size:8.2px">backpressure spill buffer</text>
+
+  <rect x="386" y="294" width="166" height="36" rx="6" fill="#ffffff" stroke="#bae6fd"/>
+  <text x="469" y="310" text-anchor="middle" class="sans title" style="font-size:9.6px;fill:#0369a1">Lazy Deadline Heap</text>
+  <text x="469" y="323" text-anchor="middle" class="mono sub" style="font-size:8.2px">idle · ttl · exact byte cap</text>
+
+  <rect x="564" y="294" width="156" height="36" rx="6" fill="#ffffff" stroke="#bae6fd"/>
+  <text x="642" y="310" text-anchor="middle" class="sans title" style="font-size:9.6px;fill:#0369a1">UDP Session Table</text>
+  <text x="642" y="323" text-anchor="middle" class="mono sub" style="font-size:8.2px">(sender, local_ip) · 64-pkt</text>
+
+  <!-- RIGHT COLUMN: Lifecycle Handle & Cross-Transport Targets -->
+  <text x="760" y="30" class="sans kicker" fill="#475569">TARGETS &amp; CONTROL</text>
+
+  <!-- Lifecycle Handle & CLI box -->
+  <rect x="760" y="42" width="136" height="136" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="772" y="61" class="sans title" style="font-size:10.8px">Handle &amp; Daemon</text>
+  <line x1="770" y1="69" x2="886" y2="69" stroke="#e2e8f0"/>
+  <text x="772" y="85" class="mono code" style="font-size:8.7px;fill:#334155">close(id) · stop()</text>
+  <text x="772" y="100" class="mono code" style="font-size:8.7px;fill:#334155">drain(timeout)</text>
+  <text x="772" y="115" class="mono code" style="font-size:8.7px;fill:#334155">atomic Stats</text>
+  <line x1="770" y1="125" x2="886" y2="125" stroke="#e2e8f0"/>
+  <text x="772" y="141" class="sans title" style="font-size:9.5px;fill:#0369a1">wire CLI (clic)</text>
+  <text x="772" y="155" class="mono sub" style="font-size:8.3px">SIGHUP · --control</text>
+  <text x="772" y="168" class="mono sub" style="font-size:8.3px">text / NDJSON</text>
+
+  <!-- Control Handle dashed arrow landing cleanly on Data Plane border -->
+  <path d="M 760 112 L 746 112 L 746 212 L 739 212" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#arr-slate)"/>
+
+  <!-- Arrow Target FD -> Any Destination -->
+  <line x1="720" y1="244" x2="754" y2="244" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arr-sky)"/>
+
+  <!-- Any Destination Transport box -->
+  <rect x="760" y="198" width="136" height="146" rx="10" fill="#f0fdfa" stroke="#2dd4bf" stroke-width="1.4"/>
+  <text x="828" y="219" text-anchor="middle" class="sans title" style="font-size:10.8px;fill:#115e59">Any Target</text>
+  <text x="828" y="233" text-anchor="middle" class="sans sub" style="font-size:8.7px;fill:#0f766e">Cross-transport join</text>
+  <rect x="774" y="244" width="108" height="22" rx="5" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="828" y="258.5" text-anchor="middle" class="mono code" style="font-size:9.3px;fill:#0f766e">TCP ↔ Unix</text>
+  <rect x="774" y="272" width="108" height="22" rx="5" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="828" y="286.5" text-anchor="middle" class="mono code" style="font-size:9.3px;fill:#0f766e">↔ AF_VSOCK</text>
+  <rect x="774" y="300" width="108" height="22" rx="5" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="828" y="314.5" text-anchor="middle" class="mono code" style="font-size:9.3px;fill:#0f766e">UDP Peers</text>
+
+  <!-- Footer -->
+  <line x1="24" y1="360" x2="896" y2="360" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="460" y="383" text-anchor="middle" class="sans foot">Protocol-agnostic L4 bridge for Linux and macOS — default library depends solely on <tspan class="mono" fill="#0369a1">libc</tspan> and <tspan class="mono" fill="#0369a1">rustix</tspan> (zero async runtime).</text>
 </svg>
