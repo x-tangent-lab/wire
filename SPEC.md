@@ -63,7 +63,7 @@ This describes the crate on 10 December 2026.
 - `vsock::{serve, Addr, ParseAddrError, VsockListener, VsockStream, Connection, CID_ANY, CID_HYPERVISOR, CID_LOCAL, CID_HOST, PORT_ANY}`
 - `udp::{serve, bind_reuseport, connect_from, Connection}`
 - Root exports: `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Keepalive`, `Bridge`, `Pair`, `JoinError`, `JoinErrorKind`, `Connection`, `Stream`.
-- Default build (`default = []`) is library-only, depending on `libc` and `rustix` alone. Optional feature `command` builds the `wire` binary using `clic` 2.0 (zero-`serde`) and `humantime`.
+- Default build (`default = []`) is library-only, depending on `libc` and `rustix` alone. Optional feature `command` builds the `wire` binary using `x-tangent-lab-clic` (zero-`serde`) with a built-in zero-dependency duration parser.
 
 ## The command
 
@@ -110,23 +110,23 @@ Root command driven by `clic` 2.0 (`#[derive(Clic)]`, `overrides = "both"`).
 
 ## Files
 
-- `src/lib.rs`: crate root (`#![doc = include_str!("../README.md")]`), `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Counters`, `Wake`, `Inbox`, `EVENT_BATCH`, `OnEnd`, public re-exports.
-- `src/idle.rs`: shared lazy-repush min-heap (`Deadlines`) tracking per-connection `(idle, max_duration)` expirations and `epoll` timeouts.
-- `src/workers.rs`: auto-scaling, idle-expiring cached thread pool for callers' synchronous decision functions with panic recovery and `Event` reporting.
-- `src/copy.rs`: shared-pipe `splice(2)` transfer engine with backpressure spill buffers, `read`/`write` fallback, and exact `max_bytes` capping.
-- `src/socket.rs`: Linux socket helpers (`Keepalive`, `SO_REUSEPORT` bind, outbound `source` bind + timed non-blocking connect, `dup_cloexec`, shared `sockaddr` conversions).
-- `src/bridge.rs`: shared `epoll` + `splice(2)` `PairPool` and public standalone `Bridge` / `Pair` / `JoinError` / `JoinErrorKind`.
-- `src/stream.rs`: single-`epoll` stream server shared by TCP, Unix, and vsock, delegating joined pairs to `PairPool`.
-- `src/tcp.rs`: TCP facade (`Connection`, `bind_reuseport`, `connect_from`, `serve`).
-- `src/unix.rs`: Unix stream socket facade (`Connection`, `serve`).
-- `src/vsock.rs`: pure-`libc` Linux `AF_VSOCK` `Addr`, `VsockListener`, `VsockStream` (`OwnedFd` interop, `try_clone`), `Connection`, and `serve`.
-- `src/datagram.rs`: pre-allocated `recvmmsg(2)` ingress batch receiver and zero-copy `recvmmsg(2)`/`sendmmsg(2)` reply slab with `IP_PKTINFO`/`IPV6_RECVPKTINFO`.
-- `src/udp.rs`: single-`epoll` UDP server with `recvmmsg`/`sendmmsg` batching, per-connection limits, `stats`, `close`, `drain`, `bind_reuseport`, and `connect_from`.
-- `src/main.rs`: `wire` CLI via `clic` 2.0 (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
-- `src/output.rs`: CLI-only bounded non-blocking stdout event writer thread with drop counting and bounded shutdown flush.
-- `src/control.rs`: CLI-only non-blocking multiplexed owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
-- `tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs`, `bridge.rs`, `command.rs`, `stress.rs` (including `#[ignore]` seeded multi-transport chaos and churn soak tests), `bench.rs` (`#[ignore]` release throughput, latency percentile, scaling, scheduler, and footprint benchmarks with optional `WIRE_BENCH_JSON` NDJSON output and conservative regression guardrails), `support/mod.rs`, `trial/mod.rs`.
-- `ci.cimple` & `.github/workflows/ci.yml`: `cimple`-driven CI pipeline covering formatting (`rustfmt` + `cimple fmt`), `clippy` and unit tests across default and `--all-features`, `rustdoc` with `-D warnings`, per-suite integration tests, `x86_64-unknown-linux-musl` target tests, plus release tests, heavy stress scenarios, and release benchmarks on `main` (`--everything`) or when their files change.
+- `crates/wire/src/lib.rs`: crate root (`#![doc = include_str!("../README.md")]`, `#![warn(missing_docs)]`), `Config`, `Event`, `Serving`, `Handle`, `Stats`, `Ended`, `EndReason`, `Counters`, `Wake`, `Inbox`, `EVENT_BATCH`, `OnEnd`, public re-exports.
+- `crates/wire/src/idle.rs`: shared lazy-repush min-heap (`Deadlines`) tracking per-connection `(idle, max_duration)` expirations and `epoll` timeouts.
+- `crates/wire/src/workers.rs`: auto-scaling, idle-expiring cached thread pool for callers' synchronous decision functions with panic recovery and `Event` reporting.
+- `crates/wire/src/copy.rs`: shared-pipe `splice(2)` transfer engine with backpressure spill buffers, `read`/`write` fallback, and exact `max_bytes` capping.
+- `crates/wire/src/socket.rs`: Linux socket helpers (`Keepalive`, `SO_REUSEPORT` bind, outbound `source` bind + timed non-blocking connect, `dup_cloexec`, shared `sockaddr` conversions).
+- `crates/wire/src/bridge.rs`: shared `epoll` + `splice(2)` `PairPool` and public standalone `Bridge` / `Pair` / `JoinError` / `JoinErrorKind`.
+- `crates/wire/src/stream.rs`: single-`epoll` stream server shared by TCP, Unix, and vsock, delegating joined pairs to `PairPool`.
+- `crates/wire/src/tcp.rs`: TCP facade (`Connection`, `bind_reuseport`, `connect_from`, `serve`).
+- `crates/wire/src/unix.rs`: Unix stream socket facade (`Connection`, `serve`).
+- `crates/wire/src/vsock.rs`: pure-`libc` Linux `AF_VSOCK` `Addr`, `VsockListener`, `VsockStream` (`OwnedFd` interop, `try_clone`), `Connection`, and `serve`.
+- `crates/wire/src/datagram.rs`: pre-allocated `recvmmsg(2)` ingress batch receiver and zero-copy `recvmmsg(2)`/`sendmmsg(2)` reply slab with `IP_PKTINFO`/`IPV6_RECVPKTINFO`.
+- `crates/wire/src/udp.rs`: single-`epoll` UDP server with `recvmmsg`/`sendmmsg` batching, per-connection limits, `stats`, `close`, `drain`, `bind_reuseport`, and `connect_from`.
+- `crates/wire/src/main.rs`: `wire` CLI via `clic` (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
+- `crates/wire/src/output.rs`: CLI-only bounded non-blocking stdout event writer thread with drop counting and bounded shutdown flush.
+- `crates/wire/src/control.rs`: CLI-only non-blocking multiplexed owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
+- `crates/wire/tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs` (enforcing `vsock_loopback` when `WIRE_REQUIRE_VSOCK` is set), `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs`, `support/mod.rs`, `trial/mod.rs`.
+- `ci.cimple`, `.github/workflows/ci.yml`, `.github/actions/install-cimple/action.yml`, `deny.toml`: pinned public `cimple`-driven GitHub-hosted CI pipeline covering formatting, `cargo-deny`, `clippy`, `rustdoc`, unit/doc/integration tests, `x86_64-unknown-linux-musl`, `cargo package`, release tests, heavy stress scenarios, and release benchmarks.
 
 ## Decisions
 
