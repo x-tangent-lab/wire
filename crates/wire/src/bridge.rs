@@ -1,21 +1,19 @@
-//! Shared `epoll` + `splice(2)` joined-stream pool and the standalone
-//! [`Bridge`] for wiring any two already-open [`Stream`]s without a listener.
+//! Shared event-loop joined-stream pool (`epoll` + `splice(2)` on Linux,
+//! `kqueue` on macOS) and the standalone [`Bridge`] for wiring any two
+//! already-open [`Stream`]s without a listener.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::net::Shutdown;
-use std::os::fd::OwnedFd;
+use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rustix::buffer::spare_capacity;
-use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
-use rustix::io::Errno;
-
 use crate::copy::{Half, Pump, Step};
 use crate::idle::{self, Deadlines};
+use crate::poller::{Event, Interest, Poller};
 use crate::socket::Keepalive;
 use crate::stream::Stream;
 use crate::stream::carried::Carried;
@@ -23,7 +21,7 @@ use crate::{
     Config, Counters, EVENT_BATCH, EndReason, Ended, Handle, OnEnd, Stats, Wake, invoke_on_end,
 };
 
-/// Token for the `eventfd` that wakes the `epoll` loop.
+/// Token for the wake descriptor that interrupts the event loop.
 pub(crate) const WAKE: u64 = 0;
 
 /// Why [`Bridge::join`] or [`Pair::join`] refused a stream pair.
@@ -109,12 +107,12 @@ fn append_prefix(slot: &mut Vec<u8>, bytes: Vec<u8>) {
     }
 }
 
-/// One joined stream pair carried by an `epoll` loop.
+/// One joined stream pair carried by an event loop.
 struct Joined {
     client: Box<dyn Carried>,
     dest: Box<dyn Carried>,
-    client_events: Option<EventFlags>,
-    dest_events: Option<EventFlags>,
+    client_events: Interest,
+    dest_events: Interest,
     to_dest: Half,
     to_client: Half,
     idle: Option<Duration>,
@@ -173,7 +171,7 @@ impl PairPool {
     /// `on_end` has already been invoked).
     pub(crate) fn add(
         &mut self,
-        epoll: &OwnedFd,
+        poller: &Poller,
         id: u64,
         client: Box<dyn Carried>,
         dest: Box<dyn Carried>,
@@ -298,8 +296,8 @@ impl PairPool {
         let mut entry = Joined {
             client,
             dest,
-            client_events: None,
-            dest_events: None,
+            client_events: Interest::NONE,
+            dest_events: Interest::NONE,
             to_dest,
             to_client,
             idle: effective_idle,
@@ -309,10 +307,10 @@ impl PairPool {
             last: joined_at,
             on_end: opts.on_end,
         };
-        if !sync_pair(epoll, id, &mut entry) {
+        if !sync_pair(poller, id, &mut entry) {
             let (sent, received) = (entry.to_dest.bytes, entry.to_client.bytes);
             let duration = entry.joined_at.elapsed();
-            unregister_pair(epoll, &mut entry);
+            unregister_pair(poller, &mut entry);
             entry.client.end(Shutdown::Both);
             entry.dest.end(Shutdown::Both);
             invoke_on_end(
@@ -333,20 +331,14 @@ impl PairPool {
         true
     }
 
-    /// Processes an `epoll` event for one end of connection `id`. Returns
+    /// Processes a readiness event for one end of connection `id`. Returns
     /// `true` if the connection ended and freed its slot.
-    pub(crate) fn handle(
-        &mut self,
-        epoll: &OwnedFd,
-        id: u64,
-        is_dest: bool,
-        flags: EventFlags,
-    ) -> bool {
+    pub(crate) fn handle(&mut self, poller: &Poller, id: u64, is_dest: bool, event: Event) -> bool {
         let Some(entry) = self.joined.get_mut(&id) else {
             return false;
         };
-        let writable = flags.intersects(EventFlags::OUT | EventFlags::ERR | EventFlags::HUP);
-        let readable = flags.intersects(EventFlags::IN | EventFlags::ERR | EventFlags::HUP);
+        let writable = event.writable || event.error_or_hup;
+        let readable = event.readable || event.error_or_hup;
         let mut moved_any = false;
         let mut end_reason: Option<EndReason> = None;
 
@@ -437,18 +429,18 @@ impl PairPool {
         }
 
         if let Some(reason) = end_reason {
-            self.finish(epoll, id, reason);
+            self.finish(poller, id, reason);
             return true;
         }
         if moved_any {
             entry.last = Instant::now();
         }
         if entry.to_dest.eof && entry.to_client.eof {
-            self.finish(epoll, id, EndReason::Eof);
+            self.finish(poller, id, EndReason::Eof);
             return true;
         }
-        if !sync_pair(epoll, id, entry) {
-            self.finish(epoll, id, EndReason::Broken);
+        if !sync_pair(poller, id, entry) {
+            self.finish(poller, id, EndReason::Broken);
             return true;
         }
         false
@@ -456,7 +448,7 @@ impl PairPool {
 
     /// Expires connections whose idle or hard lifetime deadline has elapsed.
     /// Returns how many connections ended.
-    pub(crate) fn expire(&mut self, epoll: &OwnedFd, now: Instant) -> usize {
+    pub(crate) fn expire(&mut self, poller: &Poller, now: Instant) -> usize {
         let mut expired: Vec<(u64, EndReason)> = Vec::new();
         let joined = &self.joined;
         self.deadlines.expire(
@@ -472,7 +464,7 @@ impl PairPool {
         );
         let count = expired.len();
         for (id, reason) in expired {
-            self.finish(epoll, id, reason);
+            self.finish(poller, id, reason);
         }
         count
     }
@@ -483,9 +475,9 @@ impl PairPool {
 
     /// Closes one active pair with `reason`. Returns `true` if the pair was
     /// present and removed.
-    pub(crate) fn close_one(&mut self, epoll: &OwnedFd, id: u64, reason: EndReason) -> bool {
+    pub(crate) fn close_one(&mut self, poller: &Poller, id: u64, reason: EndReason) -> bool {
         if self.joined.contains_key(&id) {
-            self.finish(epoll, id, reason);
+            self.finish(poller, id, reason);
             true
         } else {
             false
@@ -494,20 +486,20 @@ impl PairPool {
 
     /// Force-closes every active pair with [`EndReason::Stopped`] and invokes
     /// each `on_end`.
-    pub(crate) fn close_all(&mut self, epoll: &OwnedFd) -> usize {
+    pub(crate) fn close_all(&mut self, poller: &Poller) -> usize {
         let ids: Vec<u64> = self.joined.keys().copied().collect();
         let count = ids.len();
         for id in ids {
-            self.finish(epoll, id, EndReason::Stopped);
+            self.finish(poller, id, EndReason::Stopped);
         }
         count
     }
 
-    fn finish(&mut self, epoll: &OwnedFd, id: u64, reason: EndReason) {
+    fn finish(&mut self, poller: &Poller, id: u64, reason: EndReason) {
         let Some(mut entry) = self.joined.remove(&id) else {
             return;
         };
-        unregister_pair(epoll, &mut entry);
+        unregister_pair(poller, &mut entry);
         if reason != EndReason::Eof {
             entry.client.end(Shutdown::Both);
             entry.dest.end(Shutdown::Both);
@@ -527,47 +519,40 @@ impl PairPool {
     }
 }
 
-pub(crate) fn client_token(id: u64) -> EventData {
-    EventData::new_u64(id << 1)
+pub(crate) fn client_token(id: u64) -> u64 {
+    id << 1
 }
 
-pub(crate) fn dest_token(id: u64) -> EventData {
-    EventData::new_u64((id << 1) | 1)
+pub(crate) fn dest_token(id: u64) -> u64 {
+    (id << 1) | 1
 }
 
 pub(crate) fn decode_token(token: u64) -> (u64, bool) {
     (token >> 1, (token & 1) != 0)
 }
 
-/// Synchronizes `epoll` interest flags for both ends of a joined pair.
+/// Synchronizes poller interest flags for both ends of a joined pair.
 ///
-/// An end with no wanted events is removed from `epoll` completely so a
-/// half-closed socket cannot spin on `EPOLLHUP`.
-fn sync_pair(epoll: &OwnedFd, id: u64, entry: &mut Joined) -> bool {
-    let mut want_client = EventFlags::empty();
-    if !entry.to_dest.eof && !entry.to_dest.has_pending() {
-        want_client |= EventFlags::IN;
-    }
-    if entry.to_client.has_pending() {
-        want_client |= EventFlags::OUT;
-    }
-
-    let mut want_dest = EventFlags::empty();
-    if !entry.to_client.eof && !entry.to_client.has_pending() {
-        want_dest |= EventFlags::IN;
-    }
-    if entry.to_dest.has_pending() {
-        want_dest |= EventFlags::OUT;
-    }
+/// An end with no wanted events is removed completely so a half-closed socket
+/// cannot spin on EOF/HUP notifications.
+fn sync_pair(poller: &Poller, id: u64, entry: &mut Joined) -> bool {
+    let want_client = Interest {
+        readable: !entry.to_dest.eof && !entry.to_dest.has_pending(),
+        writable: entry.to_client.has_pending(),
+    };
+    let want_dest = Interest {
+        readable: !entry.to_client.eof && !entry.to_client.has_pending(),
+        writable: entry.to_dest.has_pending(),
+    };
 
     sync_fd(
-        epoll,
+        poller,
         &*entry.client,
         client_token(id),
         &mut entry.client_events,
         want_client,
     ) && sync_fd(
-        epoll,
+        poller,
         &*entry.dest,
         dest_token(id),
         &mut entry.dest_events,
@@ -576,36 +561,37 @@ fn sync_pair(epoll: &OwnedFd, id: u64, entry: &mut Joined) -> bool {
 }
 
 fn sync_fd(
-    epoll: &OwnedFd,
+    poller: &Poller,
     socket: &dyn Carried,
-    token: EventData,
-    current: &mut Option<EventFlags>,
-    want: EventFlags,
+    token: u64,
+    current: &mut Interest,
+    want: Interest,
 ) -> bool {
-    let target = (!want.is_empty()).then_some(want);
-    if *current == target {
+    if *current == want {
         return true;
     }
-    let result = match (*current, target) {
-        (None, Some(flags)) => epoll::add(epoll, socket.as_fd(), token, flags),
-        (Some(_), Some(flags)) => epoll::modify(epoll, socket.as_fd(), token, flags),
-        (Some(_), None) => epoll::delete(epoll, socket.as_fd()),
-        (None, None) => Ok(()),
+    let result = match (current.is_empty(), want.is_empty()) {
+        (true, false) => poller.add(socket.as_fd(), token, want),
+        (false, false) => poller.modify(socket.as_fd(), token, *current, want),
+        (false, true) => poller.delete(socket.as_fd(), *current),
+        (true, true) => Ok(()),
     };
     if result.is_ok() {
-        *current = target;
+        *current = want;
         true
     } else {
         false
     }
 }
 
-fn unregister_pair(epoll: &OwnedFd, entry: &mut Joined) {
-    if entry.client_events.take().is_some() {
-        let _ = epoll::delete(epoll, entry.client.as_fd());
+fn unregister_pair(poller: &Poller, entry: &mut Joined) {
+    if !entry.client_events.is_empty() {
+        let _ = poller.delete(entry.client.as_fd(), entry.client_events);
+        entry.client_events = Interest::NONE;
     }
-    if entry.dest_events.take().is_some() {
-        let _ = epoll::delete(epoll, entry.dest.as_fd());
+    if !entry.dest_events.is_empty() {
+        let _ = poller.delete(entry.dest.as_fd(), entry.dest_events);
+        entry.dest_events = Interest::NONE;
     }
 }
 
@@ -758,12 +744,12 @@ impl<A: Stream, B: Stream> Pair<'_, A, B> {
 }
 
 impl Bridge {
-    /// Starts a standalone `epoll` + `splice(2)` pump configured by `config`.
+    /// Starts a standalone event-loop pump configured by `config`.
     pub fn new(config: Config) -> io::Result<Bridge> {
         let wake = Arc::new(Wake::new()?);
-        let epoll = epoll::create(CreateFlags::CLOEXEC)?;
+        let poller = Poller::new()?;
         let pump = Pump::new()?;
-        epoll::add(&epoll, &*wake, EventData::new_u64(WAKE), EventFlags::IN)?;
+        poller.add(wake.as_fd(), WAKE, Interest::READ)?;
         let counters = Arc::new(Counters::default());
         let shared = Arc::new(BridgeShared {
             max_connections: config.max_connections,
@@ -780,7 +766,7 @@ impl Bridge {
         let default_idle = config.idle;
         let running = thread::Builder::new().spawn(move || {
             run_bridge(
-                epoll,
+                poller,
                 pump,
                 default_idle,
                 loop_wake,
@@ -855,7 +841,7 @@ impl Drop for Bridge {
 }
 
 fn run_bridge(
-    epoll: OwnedFd,
+    poller: Poller,
     pump: Pump,
     default_idle: Option<Duration>,
     wake: Arc<Wake>,
@@ -878,7 +864,7 @@ fn run_bridge(
 
     while !wake.is_stopped() {
         let now = Instant::now();
-        let expired = pool.expire(&epoll, now);
+        let expired = pool.expire(&poller, now);
         release(expired);
         // Drain queued joins and pending closes under `shared.lock()` so a
         // `join()` followed by `close()` cannot split across the two queues.
@@ -889,12 +875,12 @@ fn run_bridge(
             wake.drain_closes(&mut closes);
         }
         for cmd in pending.drain(..) {
-            if !pool.add(&epoll, cmd.id, cmd.client, cmd.dest, cmd.opts) {
+            if !pool.add(&poller, cmd.id, cmd.client, cmd.dest, cmd.opts) {
                 release(1);
             }
         }
         for id in closes.drain(..) {
-            if pool.close_one(&epoll, id, EndReason::Closed) {
+            if pool.close_one(&poller, id, EndReason::Closed) {
                 release(1);
             }
         }
@@ -912,15 +898,14 @@ fn run_bridge(
             .flatten()
             .map(|d| d.saturating_duration_since(now));
         let timeout = idle::earlier(pool.next_timeout(now), drain_left);
-        let spec = idle::timespec(timeout);
         events.clear();
-        match epoll::wait(&epoll, spare_capacity(&mut events), spec.as_ref()) {
-            Ok(_) => {}
-            Err(Errno::INTR) => continue,
+        match poller.wait(&mut events, timeout) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
         for event in events.drain(..) {
-            match event.data.u64() {
+            match event.token {
                 WAKE => {
                     wake.drain_events();
                     if wake.is_stopped() {
@@ -929,7 +914,7 @@ fn run_bridge(
                 }
                 token => {
                     let (id, is_dest) = decode_token(token);
-                    if pool.handle(&epoll, id, is_dest, event.flags) {
+                    if pool.handle(&poller, id, is_dest, event) {
                         release(1);
                     }
                 }
@@ -938,7 +923,7 @@ fn run_bridge(
     }
 
     // Immediate shutdown or drain timeout elapsed: close everything left.
-    let closed = pool.close_all(&epoll);
+    let closed = pool.close_all(&poller);
     release(closed);
     {
         let mut state = shared.lock();

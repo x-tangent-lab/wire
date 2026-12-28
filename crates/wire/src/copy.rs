@@ -1,18 +1,21 @@
-//! Non-blocking stream transfer engine for an `epoll` loop.
+//! Non-blocking stream transfer engine for an event loop.
 //!
-//! Uses a single reusable non-blocking pipe per loop to `splice(2)` bytes
-//! between joined sockets with zero userspace copies on the normal path. On
-//! backpressure, only the unwritten remainder spills into a per-direction
-//! pending buffer (the same buffer used for caller-supplied prefix bytes).
-//! Falls back transparently to `read`/`write` through one shared scratch
-//! buffer if the kernel rejects `splice`, and enforces optional byte limits
-//! cleanly without exceeding the cap.
+//! On Linux, uses a single reusable non-blocking pipe per loop to `splice(2)`
+//! bytes between joined sockets with zero userspace copies on the normal path,
+//! spilling only unwritten remainders into a per-direction pending buffer on
+//! backpressure and falling back to `read`/`write` through one shared scratch
+//! buffer if the kernel rejects `splice`. On macOS, transfers directly through
+//! the shared scratch buffer with identical backpressure, half-close, and
+//! exact byte-cap semantics.
 
 use std::io::{self, ErrorKind};
 use std::net::Shutdown;
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 
+#[cfg(target_os = "linux")]
 use rustix::io::Errno;
+#[cfg(target_os = "linux")]
 use rustix::pipe::{PipeFlags, SpliceFlags, pipe_with, splice};
 
 use crate::stream::carried::Carried;
@@ -20,11 +23,12 @@ use crate::stream::carried::Carried;
 /// Size of one splice/copy chunk, matching Linux's default 64 KiB pipe.
 const CHUNK: usize = 64 * 1024;
 
-/// Maximum bytes moved per `epoll` event for one direction before yielding
+/// Maximum bytes moved per readiness event for one direction before yielding
 /// to other ready connections on the same loop.
 const BUDGET: usize = 4 * CHUNK;
 
 /// Flags for non-blocking, zero-copy `splice(2)` calls.
+#[cfg(target_os = "linux")]
 const SPLICE_FLAGS: SpliceFlags = SpliceFlags::NONBLOCK.union(SpliceFlags::MOVE);
 
 /// Outcome of one non-blocking transfer or flush step.
@@ -40,21 +44,32 @@ pub(crate) enum Step {
     Broken { written: u64 },
 }
 
-/// Reusable pipe and scratch buffer owned by one `epoll` loop.
+/// Reusable transfer buffers (plus shared pipe on Linux) owned by one event loop.
 pub(crate) struct Pump {
+    #[cfg(target_os = "linux")]
     pipe_read: OwnedFd,
+    #[cfg(target_os = "linux")]
     pipe_write: OwnedFd,
     scratch: Vec<u8>,
 }
 
 impl Pump {
     pub(crate) fn new() -> io::Result<Pump> {
-        let (pipe_read, pipe_write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
-        Ok(Pump {
-            pipe_read,
-            pipe_write,
-            scratch: vec![0u8; CHUNK],
-        })
+        #[cfg(target_os = "linux")]
+        {
+            let (pipe_read, pipe_write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+            Ok(Pump {
+                pipe_read,
+                pipe_write,
+                scratch: vec![0u8; CHUNK],
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Pump {
+                scratch: vec![0u8; CHUNK],
+            })
+        }
     }
 
     /// Flushes any pending bytes in `half` to `to` without blocking,
@@ -110,6 +125,7 @@ impl Pump {
                 Some(left) => CHUNK.min(usize::try_from(left).unwrap_or(CHUNK)),
                 None => CHUNK,
             };
+            #[cfg(target_os = "linux")]
             if !half.no_splice {
                 match splice(
                     from.as_fd(),
@@ -208,6 +224,7 @@ impl Pump {
 
     /// Moves `in_pipe` bytes currently sitting in `self.pipe` into `to`.
     /// Always leaves the shared pipe completely empty on return.
+    #[cfg(target_os = "linux")]
     fn drain_pipe_to(
         &mut self,
         half: &mut Half,
@@ -283,6 +300,7 @@ impl Pump {
     }
 
     /// Drains `remaining` bytes from the shared pipe into `half.pending`.
+    #[cfg(target_os = "linux")]
     fn spill_pipe(&mut self, half: &mut Half, mut remaining: usize) -> bool {
         let mut spilled = Vec::with_capacity(remaining);
         while remaining > 0 {
@@ -303,6 +321,7 @@ impl Pump {
     }
 
     /// Empties `remaining` bytes from the shared pipe after a write failure.
+    #[cfg(target_os = "linux")]
     fn discard_pipe(&mut self, mut remaining: usize) {
         while remaining > 0 {
             let want = remaining.min(self.scratch.len());
@@ -316,6 +335,7 @@ impl Pump {
     }
 }
 
+#[cfg(target_os = "linux")]
 enum PipeDrain {
     Done { sent: u64 },
     Backpressured { sent: u64 },
@@ -330,6 +350,7 @@ pub(crate) struct Half {
     offset: usize,
     pub(crate) eof: bool,
     pub(crate) bytes: u64,
+    #[cfg(target_os = "linux")]
     no_splice: bool,
 }
 
@@ -340,6 +361,7 @@ impl Half {
             offset: 0,
             eof: false,
             bytes: 0,
+            #[cfg(target_os = "linux")]
             no_splice: false,
         }
     }
@@ -370,13 +392,23 @@ mod tests {
 
     #[test]
     fn enforces_exact_budget_across_prefix_and_transfer_for_both_paths() {
-        for no_splice in [false, true] {
+        #[cfg(target_os = "linux")]
+        let modes = [false, true];
+        #[cfg(not(target_os = "linux"))]
+        let modes = [true];
+
+        for no_splice in modes {
             let mut pump = Pump::new().unwrap();
             let (mut src_peer, src) = nonblocking_pair();
             let (dst, mut dst_peer) = nonblocking_pair();
 
             let mut half = Half::with_prefix(b"HEAD".to_vec());
-            half.no_splice = no_splice;
+            #[cfg(target_os = "linux")]
+            {
+                half.no_splice = no_splice;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = no_splice;
 
             // Total budget of 10 bytes: 4 from prefix + 6 from stream.
             assert_eq!(
@@ -470,10 +502,11 @@ mod tests {
         let payload: Vec<u8> = (0..12 * 1024).map(|i| ((i * 7) % 251) as u8).collect();
         src_peer.write_all(&payload).unwrap();
 
-        let mut half = Half {
-            no_splice: true,
-            ..Default::default()
-        };
+        let mut half = Half::default();
+        #[cfg(target_os = "linux")]
+        {
+            half.no_splice = true;
+        }
         assert!(matches!(
             pump.transfer(&mut half, &src, &dst, Some(8 * 1024)),
             Step::Open { .. }

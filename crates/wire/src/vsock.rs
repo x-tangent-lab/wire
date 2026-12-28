@@ -106,7 +106,7 @@ impl VsockListener {
     /// Binds and listens at `addr`. Pass [`PORT_ANY`] as the port to let the
     /// kernel choose a free ephemeral port.
     pub fn bind(addr: Addr) -> io::Result<VsockListener> {
-        let fd = socket::open_socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC)?;
+        let fd = socket::open_socket(libc::AF_VSOCK, libc::SOCK_STREAM, false)?;
         let raw = raw_vm(addr);
         // SAFETY: `raw` is a fully initialized `sockaddr_vm`.
         let rc = unsafe {
@@ -203,7 +203,7 @@ pub struct VsockStream {
 impl VsockStream {
     /// Connects to a listening vsock socket at `addr`.
     pub fn connect(addr: Addr) -> io::Result<VsockStream> {
-        let fd = socket::open_socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC)?;
+        let fd = socket::open_socket(libc::AF_VSOCK, libc::SOCK_STREAM, false)?;
         let raw = raw_vm(addr);
         // SAFETY: `raw` is a fully initialized `sockaddr_vm`.
         let rc = unsafe {
@@ -221,10 +221,7 @@ impl VsockStream {
 
     /// Connects to a listening vsock socket at `addr` within `timeout`.
     pub fn connect_timeout(addr: Addr, timeout: Duration) -> io::Result<VsockStream> {
-        let fd = socket::open_socket(
-            libc::AF_VSOCK,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-        )?;
+        let fd = socket::open_socket(libc::AF_VSOCK, libc::SOCK_STREAM, true)?;
         let raw = raw_vm(addr);
         socket::connect_nonblocking(
             fd.as_fd(),

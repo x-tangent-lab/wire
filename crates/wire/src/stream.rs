@@ -1,24 +1,21 @@
 //! What a stream of bytes is carried with, whichever kind of socket carries
-//! it: serves a listening socket on a single `epoll` loop, runs callers'
+//! it: serves a listening socket on a single event loop, runs callers'
 //! synchronous decision functions on cached workers, and delegates joined
 //! pairs to [`crate::bridge::PairPool`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use rustix::buffer::spare_capacity;
-use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
-use rustix::io::Errno;
-
 use crate::bridge::{JoinOptions, PairPool, WAKE, decode_token};
 use crate::copy::Pump;
 use crate::idle;
+use crate::poller::{Event, Interest, Poller};
 use crate::socket::{self, Keepalive};
 use crate::workers::Workers;
 use crate::{
@@ -289,8 +286,8 @@ impl<C: Stream> Drop for Connection<C> {
     }
 }
 
-/// Serves `listener` on an `epoll` loop, running `each` on cached workers
-/// for each accepted connection.
+/// Serves `listener` on an event loop, running `each` on cached workers for
+/// each accepted connection.
 pub(crate) fn serve<L: Listening>(
     listener: L,
     config: Config,
@@ -300,20 +297,15 @@ pub(crate) fn serve<L: Listening>(
     // serving loop.
     listener.never_wait()?;
     let wake = Arc::new(Wake::new()?);
-    let epoll = epoll::create(CreateFlags::CLOEXEC)?;
+    let poller = Poller::new()?;
     let pump = Pump::new()?;
-    epoll::add(&epoll, &*wake, EventData::new_u64(WAKE), EventFlags::IN)?;
+    poller.add(wake.as_fd(), WAKE, Interest::READ)?;
     let max_connections = config.max_connections;
     let idle = config.idle;
     let on_event = config.on_event;
     let listener_armed = max_connections > 0;
     if listener_armed {
-        epoll::add(
-            &epoll,
-            &listener,
-            EventData::new_u64(LISTENER),
-            EventFlags::IN,
-        )?;
+        poller.add(listener.as_fd(), LISTENER, Interest::READ)?;
     }
     let counters = Arc::new(Counters::default());
     let loop_wake = Arc::clone(&wake);
@@ -323,7 +315,7 @@ pub(crate) fn serve<L: Listening>(
         let workers = Workers::new(each, on_event.clone());
         let pool = PairPool::new(pump, idle, Arc::clone(&loop_counters));
         let mut engine = Engine {
-            epoll,
+            poller,
             listener: Some(listener),
             listener_armed,
             accept_resume: None,
@@ -425,7 +417,7 @@ impl PreJoin {
 }
 
 struct Engine<L: Listening, F> {
-    epoll: OwnedFd,
+    poller: Poller,
     listener: Option<L>,
     listener_armed: bool,
     accept_resume: Option<Instant>,
@@ -456,7 +448,7 @@ where
                 self.close_listener();
                 self.process_inbox(&mut commands);
                 self.process_closes(&mut closes);
-                let expired = self.pool.expire(&self.epoll, now);
+                let expired = self.pool.expire(&self.poller, now);
                 self.release(expired);
                 if self.active == 0 {
                     break;
@@ -466,20 +458,19 @@ where
                 }
             } else {
                 self.resume_accept_if_due(now);
-                let expired = self.pool.expire(&self.epoll, now);
+                let expired = self.pool.expire(&self.poller, now);
                 self.release(expired);
             }
             let timeout = self.next_timeout(now);
-            let spec = idle::timespec(timeout);
             events.clear();
-            match epoll::wait(&self.epoll, spare_capacity(&mut events), spec.as_ref()) {
-                Ok(_) => {}
-                Err(Errno::INTR) => continue,
+            match self.poller.wait(&mut events, timeout) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 // A thread that can no longer watch its sockets stops serving.
                 Err(_) => break,
             }
             for event in events.drain(..) {
-                match event.data.u64() {
+                match event.token {
                     WAKE => {
                         self.wake.drain_events();
                         if self.wake.is_stopped() {
@@ -498,7 +489,7 @@ where
                     }
                     token => {
                         let (id, is_dest) = decode_token(token);
-                        if self.pool.handle(&self.epoll, id, is_dest, event.flags) {
+                        if self.pool.handle(&self.poller, id, is_dest, event) {
                             self.release(1);
                         }
                     }
@@ -525,7 +516,7 @@ where
     fn close_listener(&mut self) {
         if let Some(listener) = self.listener.take() {
             if self.listener_armed {
-                let _ = epoll::delete(&self.epoll, &listener);
+                let _ = self.poller.delete(listener.as_fd(), Interest::READ);
                 self.listener_armed = false;
             }
             drop(listener);
@@ -549,18 +540,15 @@ where
             && self.accept_resume.is_none()
             && !self.wake.is_draining();
         if want && !self.listener_armed {
-            if epoll::add(
-                &self.epoll,
-                listener,
-                EventData::new_u64(LISTENER),
-                EventFlags::IN,
-            )
-            .is_ok()
+            if self
+                .poller
+                .add(listener.as_fd(), LISTENER, Interest::READ)
+                .is_ok()
             {
                 self.listener_armed = true;
             }
         } else if !want && self.listener_armed {
-            let _ = epoll::delete(&self.epoll, listener);
+            let _ = self.poller.delete(listener.as_fd(), Interest::READ);
             self.listener_armed = false;
         }
     }
@@ -633,7 +621,7 @@ where
         closes.clear();
         self.wake.drain_closes(closes);
         for id in closes.drain(..) {
-            if self.pool.close_one(&self.epoll, id, EndReason::Closed) {
+            if self.pool.close_one(&self.poller, id, EndReason::Closed) {
                 self.release(1);
             } else {
                 self.pre_join.abort(id);
@@ -669,7 +657,7 @@ where
                         );
                     } else if !self
                         .pool
-                        .add(&self.epoll, id, Box::new(client), destination, opts)
+                        .add(&self.poller, id, Box::new(client), destination, opts)
                     {
                         self.release(1);
                     }
@@ -680,7 +668,7 @@ where
 
     fn shutdown(&mut self, commands: &mut Vec<Command<L::Client>>) {
         self.close_listener();
-        let closed = self.pool.close_all(&self.epoll);
+        let closed = self.pool.close_all(&self.poller);
         self.release(closed);
         self.pre_join.end();
         self.workers.shutdown();

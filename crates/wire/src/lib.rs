@@ -1,18 +1,20 @@
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("wire only supports Linux");
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("wire only supports Linux and macOS");
 
 mod bridge;
 mod copy;
 mod datagram;
 mod idle;
+mod poller;
 mod socket;
 mod stream;
 pub mod tcp;
 pub mod udp;
 pub mod unix;
+#[cfg(target_os = "linux")]
 pub mod vsock;
 mod workers;
 
@@ -30,6 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::Errno;
 
@@ -113,8 +116,14 @@ pub struct Ended {
     pub reason: EndReason,
 }
 
-/// Configuration for [`tcp::serve`], [`unix::serve`], [`vsock::serve`],
-/// [`udp::serve`], and [`Bridge::new`].
+#[cfg_attr(
+    target_os = "linux",
+    doc = "Configuration for [`tcp::serve`], [`unix::serve`], [`vsock::serve`], [`udp::serve`], and [`Bridge::new`]."
+)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    doc = "Configuration for [`tcp::serve`], [`unix::serve`], [`udp::serve`], and [`Bridge::new`]."
+)]
 #[derive(Clone)]
 pub struct Config {
     pub(crate) max_connections: usize,
@@ -358,11 +367,16 @@ const MODE_RUNNING: u8 = 0;
 const MODE_DRAINING: u8 = 1;
 const MODE_STOPPED: u8 = 2;
 
-/// Wakes an `epoll` loop for queued work, single-connection closes, graceful
-/// drain, or immediate stop.
+/// Wakes a serving or bridge event loop for queued work, single-connection
+/// closes, graceful drain, or immediate stop.
 #[derive(Debug)]
 pub(crate) struct Wake {
+    #[cfg(target_os = "linux")]
     fd: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    read_fd: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    write_fd: OwnedFd,
     mode: AtomicU8,
     drain_deadline: Mutex<Option<Instant>>,
     close_ids: Mutex<Vec<u64>>,
@@ -370,23 +384,51 @@ pub(crate) struct Wake {
 
 impl Wake {
     pub(crate) fn new() -> io::Result<Wake> {
-        let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
-        Ok(Wake {
-            fd,
-            mode: AtomicU8::new(MODE_RUNNING),
-            drain_deadline: Mutex::new(None),
-            close_ids: Mutex::new(Vec::new()),
-        })
+        #[cfg(target_os = "linux")]
+        {
+            let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+            Ok(Wake {
+                fd,
+                mode: AtomicU8::new(MODE_RUNNING),
+                drain_deadline: Mutex::new(None),
+                close_ids: Mutex::new(Vec::new()),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (read_fd, write_fd) = crate::socket::pipe_cloexec_nonblock()?;
+            Ok(Wake {
+                read_fd,
+                write_fd,
+                mode: AtomicU8::new(MODE_RUNNING),
+                drain_deadline: Mutex::new(None),
+                close_ids: Mutex::new(Vec::new()),
+            })
+        }
     }
 
     /// Wakes the loop without blocking.
     pub(crate) fn notify(&self) {
-        let one = 1u64.to_ne_bytes();
-        loop {
-            match rustix::io::write(&self.fd, &one) {
-                Ok(_) | Err(Errno::AGAIN) => return,
-                Err(Errno::INTR) => {}
-                Err(_) => return,
+        #[cfg(target_os = "linux")]
+        {
+            let one = 1u64.to_ne_bytes();
+            loop {
+                match rustix::io::write(&self.fd, &one) {
+                    Ok(_) | Err(Errno::AGAIN) => return,
+                    Err(Errno::INTR) => {}
+                    Err(_) => return,
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let one = [1u8];
+            loop {
+                match rustix::io::write(&self.write_fd, &one) {
+                    Ok(_) | Err(Errno::AGAIN) => return,
+                    Err(Errno::INTR) => {}
+                    Err(_) => return,
+                }
             }
         }
     }
@@ -449,14 +491,29 @@ impl Wake {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Clears pending notifications on the `eventfd`.
+    /// Clears pending notifications on the wake descriptor.
     pub(crate) fn drain_events(&self) {
-        let mut count = [0u8; 8];
-        loop {
-            match rustix::io::read(&self.fd, &mut count) {
-                Ok(_) | Err(Errno::AGAIN) => return,
-                Err(Errno::INTR) => {}
-                Err(_) => return,
+        #[cfg(target_os = "linux")]
+        {
+            let mut count = [0u8; 8];
+            loop {
+                match rustix::io::read(&self.fd, &mut count) {
+                    Ok(_) | Err(Errno::AGAIN) => return,
+                    Err(Errno::INTR) => {}
+                    Err(_) => return,
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut buf = [0u8; 64];
+            loop {
+                match rustix::io::read(&self.read_fd, &mut buf) {
+                    Ok(0) | Err(Errno::AGAIN) => return,
+                    Ok(_) => {}
+                    Err(Errno::INTR) => {}
+                    Err(_) => return,
+                }
             }
         }
     }
@@ -464,7 +521,14 @@ impl Wake {
 
 impl AsFd for Wake {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+        #[cfg(target_os = "linux")]
+        {
+            self.fd.as_fd()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.read_fd.as_fd()
+        }
     }
 }
 
