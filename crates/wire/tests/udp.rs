@@ -131,13 +131,14 @@ fn each_sender_gets_its_own_answers_from_the_address_it_wrote_to() {
     let quiet = Duration::from_millis(500);
     let (served, ended, _serving) = serve("0.0.0.0", 64, quiet, shout.address);
     // Another address of this machine than the one an answer would leave
-    // from by itself.
-    let written_to = SocketAddr::from(([127, 0, 0, 2], served.port()));
+    // from by itself (`127.0.0.2` on Linux, `127.0.0.1` on macOS).
+    let written_to = SocketAddr::from((support::ALT_LOOPBACK, served.port()));
 
     let mut carried = 0;
     let senders: Vec<UdpSocket> = (0..20).map(|_| toward(written_to)).collect();
+    let repeats = if cfg!(target_os = "linux") { 6000 } else { 900 };
     for (number, sender) in senders.iter().enumerate() {
-        let long = format!("line {number} ").repeat(6000);
+        let long = format!("line {number} ").repeat(repeats);
         for datagram in [format!("ping {number}"), String::new(), long] {
             assert_eq!(
                 ask(sender, datagram.as_bytes()),
@@ -318,9 +319,14 @@ fn zero_quiet_time_flushes_kept_datagrams_and_ends() {
 #[test]
 fn an_error_of_the_network_does_not_end_a_connection() {
     for attempt in 0..5 {
-        // Bind on a loopback address no other test uses so ephemeral
+        // Bind on a loopback address no other test uses on Linux so ephemeral
         // `127.0.0.1:0` allocations cannot steal the port while it is closed.
-        let nobody = UdpSocket::bind("127.0.0.3:0").unwrap();
+        let nobody_addr = if cfg!(target_os = "linux") {
+            "127.0.0.3:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let nobody = UdpSocket::bind(nobody_addr).unwrap();
         let to = nobody.local_addr().unwrap();
         drop(nobody);
         let (served, ended, serving) = serve("127.0.0.1", 64, NEVER_QUIET, to);
@@ -384,7 +390,7 @@ fn per_connection_limits_stats_drain_and_reuseport() {
         socket,
         Config::new().max_connections(64).idle(NEVER_QUIET),
         move |connection| {
-            let dest = udp::connect_from(IpAddr::V4([127, 0, 0, 2].into()), to).unwrap();
+            let dest = udp::connect_from(IpAddr::V4(support::ALT_LOOPBACK.into()), to).unwrap();
             let ended_tx = ended_tx.clone();
             match connection.first() {
                 b"cap" => connection
@@ -428,7 +434,7 @@ fn per_connection_limits_stats_drain_and_reuseport() {
         shout
             .sources()
             .iter()
-            .any(|addr| addr.ip() == IpAddr::V4([127, 0, 0, 2].into()))
+            .any(|addr| addr.ip() == IpAddr::V4(support::ALT_LOOPBACK.into()))
     );
 
     // 2. Per-connection `idle` override (150ms vs 60s server default).
@@ -554,8 +560,8 @@ fn batched_replies_preserve_order_local_address_and_byte_caps() {
     )
     .unwrap();
 
-    // Target 127.0.0.2 so the connected client rejects replies lacking IP_PKTINFO.
-    let target = SocketAddr::from(([127, 0, 0, 2], port));
+    // Target secondary loopback on Linux so connected clients reject replies lacking IP_PKTINFO.
+    let target = SocketAddr::from((support::ALT_LOOPBACK, port));
 
     // 1. 35-reply burst crossing multiple sendmmsg flushes + 0-byte datagram.
     let s1 = toward(target);
@@ -1039,7 +1045,7 @@ fn pre_join_close_drain_admission_zero_cap_and_connect_from() {
             .kind(),
         ErrorKind::AddrNotAvailable
     );
-    let src_v4 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let src_v4 = IpAddr::V4(Ipv4Addr::from(support::ALT_LOOPBACK));
     let bound = udp::connect_from(src_v4, v4_target).unwrap();
     assert_eq!(bound.local_addr().unwrap().ip(), src_v4);
     assert_eq!(ask(&bound, b"src"), b"SRC");

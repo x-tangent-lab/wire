@@ -1,5 +1,8 @@
-//! Batched UDP datagram reception (`recvmmsg`) and sending (`sendmmsg`) with
-//! local-address tracking (`IP_PKTINFO` / `IPV6_RECVPKTINFO`).
+//! Batched UDP datagram reception and sending with local-address tracking
+//! (`IP_PKTINFO` / `IPV6_RECVPKTINFO`).
+//!
+//! Uses `recvmmsg(2)` / `sendmmsg(2)` on Linux and non-blocking `recvmsg(2)` /
+//! `sendmsg(2)` loops on macOS behind the same batch slab interface.
 //!
 //! A socket that is bound to every address of a machine receives datagrams
 //! for each of them. Its answer has to leave from the address that the
@@ -19,31 +22,31 @@ use crate::socket;
 /// More bytes than a datagram of UDP can carry.
 pub(crate) const LONGEST: usize = 65536;
 
-/// Maximum datagrams moved in one `recvmmsg(2)` or `sendmmsg(2)` call.
+/// Maximum datagrams moved in one receive or reply batch.
 pub(crate) const BATCH: usize = 16;
 
 /// Non-blocking flag type differs between glibc (`c_int`) and musl (`c_uint`).
-#[cfg(target_env = "musl")]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 const MMSG_DONTWAIT: libc::c_uint = libc::MSG_DONTWAIT as libc::c_uint;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 const MMSG_DONTWAIT: libc::c_int = libc::MSG_DONTWAIT;
 
-#[cfg(target_env = "musl")]
+#[cfg(any(target_env = "musl", target_os = "macos"))]
 const fn cmsg_len(n: usize) -> libc::socklen_t {
     n as libc::socklen_t
 }
 
-#[cfg(not(target_env = "musl"))]
+#[cfg(not(any(target_env = "musl", target_os = "macos")))]
 const fn cmsg_len(n: usize) -> usize {
     n
 }
 
-#[cfg(target_env = "musl")]
+#[cfg(any(target_env = "musl", target_os = "macos"))]
 const fn cmsg_len_u32(n: u32) -> libc::socklen_t {
     n
 }
 
-#[cfg(not(target_env = "musl"))]
+#[cfg(not(any(target_env = "musl", target_os = "macos")))]
 const fn cmsg_len_u32(n: u32) -> usize {
     n as usize
 }
@@ -55,7 +58,8 @@ const fn cmsg_len_u32(n: u32) -> usize {
 struct Control([u8; 64]);
 
 /// Pre-allocated buffers for receiving up to [`BATCH`] datagrams with their
-/// local destination addresses in a single `recvmmsg(2)` syscall.
+/// local destination addresses.
+#[cfg(target_os = "linux")]
 pub(crate) struct RecvBatch {
     data: Vec<u8>,
     names: Vec<libc::sockaddr_storage>,
@@ -64,6 +68,7 @@ pub(crate) struct RecvBatch {
     headers: Vec<libc::mmsghdr>,
 }
 
+#[cfg(target_os = "linux")]
 impl RecvBatch {
     pub(crate) fn new() -> RecvBatch {
         // SAFETY: `sockaddr_storage`, `iovec`, and `mmsghdr` are plain C POD
@@ -134,6 +139,79 @@ impl RecvBatch {
     }
 }
 
+/// Pre-allocated buffers for receiving up to [`BATCH`] datagrams with their
+/// local destination addresses via non-blocking `recvmsg(2)`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct RecvBatch {
+    data: Vec<u8>,
+    names: Vec<libc::sockaddr_storage>,
+    lengths: [usize; BATCH],
+    locals: [Option<IpAddr>; BATCH],
+}
+
+#[cfg(not(target_os = "linux"))]
+impl RecvBatch {
+    pub(crate) fn new() -> RecvBatch {
+        // SAFETY: `sockaddr_storage` is a plain C POD struct where zero is valid.
+        let names = vec![unsafe { mem::zeroed() }; BATCH];
+        RecvBatch {
+            data: vec![0u8; BATCH * LONGEST],
+            names,
+            lengths: [0; BATCH],
+            locals: [None; BATCH],
+        }
+    }
+
+    /// Receives up to [`BATCH`] ready datagrams without blocking, returning
+    /// how many arrived.
+    pub(crate) fn receive(&mut self, socket: &UdpSocket) -> io::Result<usize> {
+        let mut count = 0usize;
+        let mut control = Control([0; 64]);
+        while count < BATCH {
+            let start = count * LONGEST;
+            let mut iov = libc::iovec {
+                iov_base: self.data[start..start + LONGEST].as_mut_ptr().cast(),
+                iov_len: LONGEST,
+            };
+            // SAFETY: zeroed `msghdr` is valid POD before populating pointers.
+            let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
+            hdr.msg_name = ptr::from_mut(&mut self.names[count]).cast();
+            hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            hdr.msg_iov = &raw mut iov;
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = control.0.as_mut_ptr().cast();
+            hdr.msg_controllen = cmsg_len(control.0.len());
+            // SAFETY: all pointers in `hdr` stay live and unaliased for the call.
+            let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut hdr, libc::MSG_DONTWAIT) };
+            if n >= 0 {
+                self.lengths[count] = (n as usize).min(LONGEST);
+                self.locals[count] = extract_local_address(&hdr);
+                count += 1;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if count > 0 {
+                    return Ok(count);
+                }
+                return Err(err);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Reads the `index`-th datagram from the most recent [`receive`](Self::receive).
+    pub(crate) fn get(&self, index: usize) -> Option<(&[u8], SocketAddr, Option<IpAddr>)> {
+        let length = (*self.lengths.get(index)?).min(LONGEST);
+        let start = index * LONGEST;
+        let payload = self.data.get(start..start + length)?;
+        let from = socket::socket_addr(&self.names[index])?;
+        let to = self.locals[index];
+        Some((payload, from, to))
+    }
+}
+
 /// Routing and accounting metadata for one queued reply datagram.
 #[derive(Clone, Copy)]
 struct ReplyMeta {
@@ -146,6 +224,7 @@ struct ReplyMeta {
 /// Pre-allocated slab for receiving replies from connected destination sockets
 /// via `recvmmsg(2)` and sending them back through the served socket in a
 /// single `sendmmsg(2)` call with per-message `IP_PKTINFO` / `IPV6_RECVPKTINFO`.
+#[cfg(target_os = "linux")]
 pub(crate) struct ReplyBatch {
     data: Vec<u8>,
     names: Vec<libc::sockaddr_storage>,
@@ -155,6 +234,7 @@ pub(crate) struct ReplyBatch {
     meta: Vec<ReplyMeta>,
 }
 
+#[cfg(target_os = "linux")]
 impl ReplyBatch {
     pub(crate) fn new() -> ReplyBatch {
         // SAFETY: `sockaddr_storage`, `iovec`, and `mmsghdr` are plain C POD
@@ -321,6 +401,147 @@ impl ReplyBatch {
     }
 }
 
+/// Pre-allocated slab for receiving replies from connected destination sockets
+/// and sending them back through the served socket via `sendmsg(2)` with
+/// per-message `IP_PKTINFO` / `IPV6_PKTINFO`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct ReplyBatch {
+    data: Vec<u8>,
+    lengths: [usize; BATCH],
+    meta: Vec<ReplyMeta>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ReplyBatch {
+    pub(crate) fn new() -> ReplyBatch {
+        ReplyBatch {
+            data: vec![0u8; BATCH * LONGEST],
+            lengths: [0; BATCH],
+            meta: Vec::with_capacity(BATCH),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.meta.is_empty()
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.meta.len() >= BATCH
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.meta.clear();
+    }
+
+    /// Receives up to the remaining free slots directly from a connected
+    /// destination socket without blocking.
+    pub(crate) fn recv_into(&mut self, dest: &UdpSocket) -> io::Result<Range<usize>> {
+        let start = self.meta.len();
+        let mut count = 0usize;
+        while start + count < BATCH {
+            let slot = start + count;
+            let buf_start = slot * LONGEST;
+            // SAFETY: `self.data[buf_start..buf_start + LONGEST]` is valid writable memory.
+            let n = unsafe {
+                libc::recv(
+                    dest.as_raw_fd(),
+                    self.data[buf_start..buf_start + LONGEST]
+                        .as_mut_ptr()
+                        .cast(),
+                    LONGEST,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n >= 0 {
+                self.lengths[slot] = (n as usize).min(LONGEST);
+                count += 1;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if count > 0 {
+                    return Ok(start..start + count);
+                }
+                return Err(err);
+            }
+        }
+        Ok(start..start + count)
+    }
+
+    /// Returns the byte length of the reply received into `slot`.
+    pub(crate) fn slot_len(&self, slot: usize) -> usize {
+        self.lengths[slot].min(LONGEST)
+    }
+
+    /// Commits a received slot into the outgoing reply batch.
+    pub(crate) fn commit(
+        &mut self,
+        slot: usize,
+        session_id: u64,
+        to: SocketAddr,
+        from: Option<IpAddr>,
+    ) {
+        debug_assert_eq!(slot, self.meta.len());
+        let len = self.slot_len(slot);
+        self.meta.push(ReplyMeta {
+            session_id,
+            to,
+            from,
+            len,
+        });
+    }
+
+    /// Sends all committed replies through `socket` using `sendmsg(2)` and
+    /// calls `on_sent(session_id, bytes)` for each datagram accepted by the
+    /// kernel.
+    pub(crate) fn flush(&mut self, socket: &UdpSocket, mut on_sent: impl FnMut(u64, u64)) {
+        let mut control = Control([0; 64]);
+        for (i, meta) in self.meta.iter().enumerate() {
+            let (mut name, name_len) = socket::raw_sockaddr(meta.to);
+            let mut iov = libc::iovec {
+                iov_base: self.data[i * LONGEST..i * LONGEST + meta.len]
+                    .as_mut_ptr()
+                    .cast(),
+                iov_len: meta.len,
+            };
+            // SAFETY: zeroed `msghdr` is valid POD before populating pointers.
+            let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
+            hdr.msg_name = ptr::from_mut(&mut name).cast();
+            hdr.msg_namelen = name_len;
+            hdr.msg_iov = &raw mut iov;
+            hdr.msg_iovlen = 1;
+            if let Some(from) = meta.from {
+                // SAFETY: `control` lives for the entire `sendmsg` call below.
+                unsafe {
+                    write_local_address(&mut hdr, &raw mut control, from);
+                }
+            }
+            loop {
+                // SAFETY: all buffers referenced by `hdr` live across the call.
+                let sent = unsafe {
+                    libc::sendmsg(socket.as_raw_fd(), &raw const hdr, libc::MSG_DONTWAIT)
+                };
+                if sent >= 0 {
+                    on_sent(meta.session_id, meta.len as u64);
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => {
+                        self.meta.clear();
+                        return;
+                    }
+                    // Skip a single failing datagram so remaining senders still get replies.
+                    _ => break,
+                }
+            }
+        }
+        self.meta.clear();
+    }
+}
+
 /// Makes a socket say, with each datagram it receives, which local address
 /// the datagram was sent to.
 pub(crate) fn say_local_address(socket: &UdpSocket) -> io::Result<()> {
@@ -358,7 +579,10 @@ fn extract_local_address(message: &libc::msghdr) -> Option<IpAddr> {
             match ((*header).cmsg_level, (*header).cmsg_type) {
                 (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
                     let about: libc::in_pktinfo = ptr::read_unaligned(carried.cast());
+                    #[cfg(target_os = "linux")]
                     let address = u32::from_be(about.ipi_spec_dst.s_addr);
+                    #[cfg(not(target_os = "linux"))]
+                    let address = u32::from_be(about.ipi_addr.s_addr);
                     to = Some(IpAddr::V4(Ipv4Addr::from(address)));
                 }
                 (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
@@ -415,9 +639,37 @@ unsafe fn write_local_address(message: &mut libc::msghdr, control: *mut Control,
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
+
+    fn wait_receive(batch: &mut RecvBatch, socket: &UdpSocket) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match batch.receive(socket) {
+                Ok(n) if n > 0 => return n,
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected receive error: {err}"),
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for datagram");
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_recv_into(batch: &mut ReplyBatch, socket: &UdpSocket) -> Range<usize> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match batch.recv_into(socket) {
+                Ok(range) if !range.is_empty() => return range,
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected reply recv_into error: {err}"),
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for reply");
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn pktinfo_round_trips_across_v4_loopbacks_and_v6() {
@@ -427,10 +679,13 @@ mod tests {
         say_local_address(&served).unwrap();
         let port = served.local_addr().unwrap().port();
 
+        #[cfg(target_os = "linux")]
         let targets = [
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
         ];
+        #[cfg(not(target_os = "linux"))]
+        let targets = [IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))];
         let senders: Vec<UdpSocket> = targets
             .iter()
             .enumerate()
@@ -467,7 +722,7 @@ mod tests {
         let mut replies = ReplyBatch::new();
         for (idx, (payload, from, local_ip)) in got.iter().enumerate() {
             backend_tx.send(payload).unwrap();
-            let range = replies.recv_into(&backend_rx).unwrap();
+            let range = wait_recv_into(&mut replies, &backend_rx);
             assert_eq!(range.len(), 1);
             replies.commit(range.start, idx as u64 + 1, *from, *local_ip);
         }
@@ -494,7 +749,7 @@ mod tests {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6_port),
             )
             .unwrap();
-        let n = recv.receive(&v6).unwrap();
+        let n = wait_receive(&mut recv, &v6);
         assert_eq!(n, 1);
         let (data, _, to) = recv.get(0).unwrap();
         assert_eq!(data, b"v6");
@@ -521,7 +776,7 @@ mod tests {
         let mut batch = ReplyBatch::new();
         // Slot 0: mismatched family (IPv6 destination on IPv4 socket -> EAFNOSUPPORT).
         src.send(b"bad-dest").unwrap();
-        let r0 = batch.recv_into(&dst).unwrap();
+        let r0 = wait_recv_into(&mut batch, &dst);
         assert_eq!(r0.len(), 1);
         batch.commit(
             r0.start,
@@ -532,7 +787,7 @@ mod tests {
 
         // Slot 1: valid IPv4 sibling right after the failing entry.
         src.send(b"good-sibling").unwrap();
-        let r1 = batch.recv_into(&dst).unwrap();
+        let r1 = wait_recv_into(&mut batch, &dst);
         assert_eq!(r1.len(), 1);
         batch.commit(
             r1.start,

@@ -1,5 +1,6 @@
 # Checks every pull request, and `main` after every merge, using a pinned
-# public release of `cimple` on GitHub-hosted runners.
+# public release of `cimple` on GitHub-hosted Linux runners plus macOS
+# verification on `macos-latest`.
 name: CI
 
 on:
@@ -59,3 +60,26 @@ jobs:
       - name: Run cimple for main
         if: github.event_name != 'pull_request'
         run: cimple run -c ci.cimple --everything
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+
+      - name: Check lints, docs, and tests on macOS
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo clippy --workspace --locked --all-targets -- --deny warnings
+          cargo clippy --workspace --locked --all-features --all-targets -- --deny warnings
+          cargo doc --workspace --locked --no-deps
+          cargo doc --workspace --locked --all-features --no-deps
+          cargo test --workspace --locked --all-features --no-fail-fast

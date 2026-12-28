@@ -302,12 +302,20 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         (
             "vsock-udp",
             format!("{free}\nto = \"vsock://1:9000\"\nprotocol = \"udp\"\n"),
-            "vsock socket carries a stream",
+            if cfg!(target_os = "linux") {
+                "vsock socket carries a stream"
+            } else {
+                "only supported on Linux"
+            },
         ),
         (
             "vsock-to-any",
             format!("{free}\nto = \"vsock://any:0\"\n"),
-            "concrete vsock CID and port",
+            if cfg!(target_os = "linux") {
+                "concrete vsock CID and port"
+            } else {
+                "only supported on Linux"
+            },
         ),
         (
             "taken",
@@ -507,9 +515,10 @@ fn json_format_quiet_workers_source_limits_and_drain() {
     });
 
     // 1. JSON format + workers=2 + source + keepalive + max_bytes + --drain.
+    let source_ip = support::ALT_LOOPBACK_STR;
     let file = format!(
         "[forwards.web]\nlisten = \"127.0.0.1:0\"\nto = \"{to}\"\n\
-         workers = 2\nsource = \"127.0.0.2\"\nkeepalive = \"30s\"\nmax_bytes = 8\n"
+         workers = 2\nsource = \"{source_ip}\"\nkeepalive = \"30s\"\nmax_bytes = 8\n"
     );
     let forward = start("json", &file, &["--format", "json", "--drain", "2s"]);
     let listening = forward.line().expect("listening json");
@@ -530,7 +539,7 @@ fn json_format_quiet_workers_source_limits_and_drain() {
     assert_eq!(&reply, b"PING");
     assert_eq!(
         peer_rx.recv().unwrap(),
-        std::net::IpAddr::V4([127, 0, 0, 2].into())
+        std::net::IpAddr::V4(support::ALT_LOOPBACK.into())
     );
     let joined = forward.line().expect("joined json");
     assert!(joined.contains(r#""event":"joined""#), "{joined}");
@@ -591,16 +600,22 @@ fn tagged_server(tag: &'static str) -> SocketAddr {
     addr
 }
 
-/// Reserves a free loopback address on a unique `127.0.1.x` IP so parallel
-/// tests binding `127.0.0.1:0` cannot steal the port before `wire` binds it.
+/// Reserves a free loopback address (on Linux, a unique `127.0.1.x` IP so
+/// parallel tests binding `127.0.0.1:0` cannot steal the port before `wire`
+/// binds it; on macOS, `127.0.0.1`).
 /// Calls `shutdown(SHUT_RDWR)` before dropping so a sibling test's concurrent
 /// `fork`/`exec` cannot briefly keep the probe listening on an inherited fd.
 fn free_addr() -> SocketAddr {
     use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static OCTET: AtomicU8 = AtomicU8::new(10);
-    let last = OCTET.fetch_add(1, Ordering::Relaxed);
-    let probe = TcpListener::bind(SocketAddr::from(([127, 0, 1, last], 0))).unwrap();
+    #[cfg(target_os = "linux")]
+    let ip = {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static OCTET: AtomicU8 = AtomicU8::new(10);
+        [127, 0, 1, OCTET.fetch_add(1, Ordering::Relaxed)]
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ip = [127, 0, 0, 1];
+    let probe = TcpListener::bind(SocketAddr::from((ip, 0))).unwrap();
     let addr = probe.local_addr().unwrap();
     // SAFETY: `probe` is a valid listening socket fd owned by this function.
     unsafe {
@@ -854,12 +869,23 @@ fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
 }
 
 /// Waits until a Unix socket path exists on disk, failing after 5 seconds.
+/// Waits until a listening Unix socket accepts connections at `path` (up to 5 s).
+///
+/// Checking `path.exists()` alone can race the window between `bind()` and
+/// `listen()`, where BSD/macOS returns `ECONNREFUSED`.
 fn wait_for_path(path: &Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !path.exists() && std::time::Instant::now() < deadline {
+    loop {
+        if UnixStream::connect(path).is_ok() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "socket did not start listening at {}",
+            path.display()
+        );
         thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(path.exists(), "socket did not appear at {}", path.display());
 }
 
 /// Sends one control request and returns the first response line.

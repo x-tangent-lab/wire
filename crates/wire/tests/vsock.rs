@@ -1,6 +1,8 @@
 //! Linux `AF_VSOCK` stream tests: address parsing and real loopback vsock
 //! forwarding (vsock <-> TCP and clean stop).
 
+#![cfg(target_os = "linux")]
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;

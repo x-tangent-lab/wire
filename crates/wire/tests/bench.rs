@@ -7,7 +7,7 @@
 //! machine-readable JSON object per recorded benchmark metric.
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,36 +17,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use support::SocketDir;
-use wire::{Bridge, Config, tcp, udp, unix, vsock};
+#[cfg(target_os = "linux")]
+use wire::vsock;
+use wire::{Bridge, Config, tcp, udp, unix};
 
 mod support;
 
-fn rss_kib(pid: &str) -> u64 {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        }
-    }
-    0
+fn rss_kib(pid: Option<u32>) -> u64 {
+    support::rss_kib(pid)
 }
 
-fn threads_of(pid: &str) -> usize {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Threads:") {
-            return rest.trim().parse().unwrap_or(0);
-        }
-    }
-    0
+fn threads_of(pid: Option<u32>) -> usize {
+    support::thread_count(pid)
 }
 
 fn open_fds() -> usize {
-    fs::read_dir("/proc/self/fd").unwrap().count()
+    support::open_fds()
 }
 
 fn record_json(name: &str, fields: &[(&str, String)]) {
@@ -403,7 +389,8 @@ fn bench_unix_and_vsock_throughput() {
         "Unix -> TCP splice regressed: {gib_s:.2} GiB/s"
     );
 
-    // vsock -> TCP (256 MiB, required when `REQUIRE_VSOCK` is set, skipped if kernel lacks vsock_loopback)
+    // vsock -> TCP (Linux only; 256 MiB, required when `REQUIRE_VSOCK` is set, skipped if kernel lacks vsock_loopback)
+    #[cfg(target_os = "linux")]
     match vsock::VsockListener::bind(vsock::Addr::new(vsock::CID_LOCAL, vsock::PORT_ANY)) {
         Ok(vlistener) => {
             let vaddr = vlistener.local_addr().unwrap();
@@ -1002,8 +989,8 @@ fn bench_high_fanout_footprint() {
     let udp_n = 500usize.min(avail.saturating_sub(tcp_n * 4) / 2);
 
     let fds_before = open_fds();
-    let rss_before = rss_kib("self");
-    let threads_before = threads_of("self");
+    let rss_before = rss_kib(None);
+    let threads_before = threads_of(None);
 
     let stop = Arc::new(AtomicBool::new(false));
     let tcp_backend = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1103,8 +1090,8 @@ fn bench_high_fanout_footprint() {
         })
         .collect();
 
-    let rss_peak = rss_kib("self");
-    let threads_peak = threads_of("self");
+    let rss_peak = rss_kib(None);
+    let threads_peak = threads_of(None);
     let rss_delta = rss_peak.saturating_sub(rss_before);
     let threads_delta = threads_peak.saturating_sub(threads_before);
     let kib_per_conn = rss_delta as f64 / (tcp_n + udp_n) as f64;
@@ -1195,9 +1182,9 @@ fn bench_cli_e2e_throughput() {
     client.read_exact(&mut ack).unwrap();
     let elapsed = started.elapsed();
 
-    let pid = child.id().to_string();
-    let rss = rss_kib(&pid);
-    let threads = threads_of(&pid);
+    let pid = Some(child.id());
+    let rss = rss_kib(pid);
+    let threads = threads_of(pid);
     let gib_s = (bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / elapsed.as_secs_f64();
     println!(
         "[bench] wire CLI E2E (-q, workers=4): 512 MiB in {:.3}s => {:.2} GiB/s | wire RSS={} KiB, threads={}",

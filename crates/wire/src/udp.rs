@@ -1,6 +1,7 @@
-//! UDP: serves a socket on a single `epoll` loop with `recvmmsg(2)` and
-//! `sendmmsg(2)` batching, and joins the datagrams of each sender to the
-//! socket that the caller's function opens for them.
+//! UDP: serves a socket on a single event loop with batched datagram I/O
+//! (`recvmmsg(2)`/`sendmmsg(2)` on Linux, `recvmsg(2)`/`sendmsg(2)` on macOS),
+//! and joins the datagrams of each sender to the socket that the caller's
+//! function opens for them.
 //!
 //! UDP has no connections, so one is made of all the datagrams that one
 //! sender writes to one address of the socket. It starts with the first of
@@ -11,17 +12,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::os::fd::OwnedFd;
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use rustix::buffer::spare_capacity;
-use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
-use rustix::io::Errno;
 
 use crate::bridge::WAKE;
 use crate::datagram::{self, RecvBatch, ReplyBatch};
 use crate::idle::{self, Deadlines};
+use crate::poller::{Event, Interest, Poller};
 use crate::socket;
 use crate::workers::Workers;
 use crate::{
@@ -195,14 +193,14 @@ pub fn serve(
     socket.set_nonblocking(true)?;
     datagram::say_local_address(&socket)?;
     let wake = Arc::new(Wake::new()?);
-    let epoll = epoll::create(CreateFlags::CLOEXEC)?;
-    epoll::add(&epoll, &*wake, EventData::new_u64(WAKE), EventFlags::IN)?;
+    let poller = Poller::new()?;
+    poller.add(wake.as_fd(), WAKE, Interest::READ)?;
     let max_connections = config.max_connections;
     let default_idle = config.idle.unwrap_or(DEFAULT_IDLE);
     let on_event = config.on_event;
     let socket_armed = max_connections > 0;
     if socket_armed {
-        epoll::add(&epoll, &socket, EventData::new_u64(SOCKET), EventFlags::IN)?;
+        poller.add(socket.as_fd(), SOCKET, Interest::READ)?;
     }
     let counters = Arc::new(Counters::default());
     let loop_wake = Arc::clone(&wake);
@@ -211,7 +209,7 @@ pub fn serve(
         let inbox = Arc::new(Inbox::new(Arc::clone(&loop_wake)));
         let workers = Workers::new(each, on_event.clone());
         let mut engine = Engine {
-            epoll,
+            poller,
             socket: Some(socket),
             socket_armed,
             socket_resume: None,
@@ -276,7 +274,7 @@ enum State {
 }
 
 struct Engine<F> {
-    epoll: OwnedFd,
+    poller: Poller,
     socket: Option<UdpSocket>,
     socket_armed: bool,
     socket_resume: Option<Instant>,
@@ -319,16 +317,15 @@ where
                 }
             }
             let timeout = self.next_timeout(now);
-            let spec = idle::timespec(timeout);
             events.clear();
-            match epoll::wait(&self.epoll, spare_capacity(&mut events), spec.as_ref()) {
-                Ok(_) => {}
-                Err(Errno::INTR) => continue,
+            match self.poller.wait(&mut events, timeout) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 // A thread that can no longer watch its sockets stops serving.
                 Err(_) => break,
             }
             for event in events.drain(..) {
-                match event.data.u64() {
+                match event.token {
                     WAKE => {
                         self.flush_replies();
                         self.wake.drain_events();
@@ -373,13 +370,10 @@ where
             self.socket_resume = None;
             if let Some(socket) = self.socket.as_ref()
                 && !self.socket_armed
-                && epoll::add(
-                    &self.epoll,
-                    socket,
-                    EventData::new_u64(SOCKET),
-                    EventFlags::IN,
-                )
-                .is_ok()
+                && self
+                    .poller
+                    .add(socket.as_fd(), SOCKET, Interest::READ)
+                    .is_ok()
             {
                 self.socket_armed = true;
             }
@@ -399,7 +393,7 @@ where
                     if let Some(socket) = self.socket.as_ref()
                         && self.socket_armed
                     {
-                        let _ = epoll::delete(&self.epoll, socket);
+                        let _ = self.poller.delete(socket.as_fd(), Interest::READ);
                         self.socket_armed = false;
                     }
                     self.socket_resume = Some(Instant::now() + SOCKET_PAUSE);
@@ -637,13 +631,10 @@ where
             );
             return;
         }
-        if epoll::add(
-            &self.epoll,
-            &destination,
-            EventData::new_u64(id + 1),
-            EventFlags::IN,
-        )
-        .is_err()
+        if self
+            .poller
+            .add(destination.as_fd(), id + 1, Interest::READ)
+            .is_err()
         {
             let ends = session.ends;
             self.sessions.remove(&id);
@@ -836,7 +827,7 @@ where
                 on_end,
                 ..
             } => {
-                let _ = epoll::delete(&self.epoll, &dest);
+                let _ = self.poller.delete(dest.as_fd(), Interest::READ);
                 drop(dest);
                 Some((
                     Ended {
@@ -862,7 +853,7 @@ where
         self.replies.clear();
         if let Some(socket) = self.socket.take() {
             if self.socket_armed {
-                let _ = epoll::delete(&self.epoll, &socket);
+                let _ = self.poller.delete(socket.as_fd(), Interest::READ);
                 self.socket_armed = false;
             }
             drop(socket);
