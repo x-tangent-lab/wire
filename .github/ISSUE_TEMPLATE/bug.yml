@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a bug in wire (TCP, Unix, vsock, UDP, Bridge, or CLI) with a minimal reproduction.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. For security vulnerabilities, do **not** open a public issue — follow `SECURITY.md`.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Component
+      options:
+        - "TCP / Unix stream serving (`tcp`, `unix`, `stream`, `copy`)"
+        - "Linux `AF_VSOCK` (`vsock`)"
+        - "UDP session forwarding (`udp`, `datagram`, `IP_PKTINFO`)"
+        - "Standalone stream bridge (`Bridge`, `Pair`)"
+        - "Event loop / poller / deadlines (`poller`, `idle`, `workers`)"
+        - "CLI command / config / `SIGHUP` reload / `--control` (`--features command`)"
+        - "Packaging / build / platform support"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & Environment
+      placeholder: "e.g., wire 0.1.0, rustc 1.100.0, Linux 6.11 x86_64 or macOS 15 arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Paste the minimal config file, CLI invocation, or Rust snippet that reproduces the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior
+      description: Paste exact diagnostics, exit codes, stats/output, or logs.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: true
