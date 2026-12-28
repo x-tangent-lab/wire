@@ -46,7 +46,7 @@ jobs:
       - name: Load vsock_loopback module when available
         run: |
           if sudo -n modprobe vsock_loopback 2>/dev/null; then
-            echo "WIRE_REQUIRE_VSOCK=1" >> "${GITHUB_ENV}"
+            echo "REQUIRE_VSOCK=1" >> "${GITHUB_ENV}"
             echo "vsock_loopback loaded; full loopback AF_VSOCK tests enforced"
           else
             echo "vsock_loopback unavailable on hosted kernel; skipping loopback AF_VSOCK binds"

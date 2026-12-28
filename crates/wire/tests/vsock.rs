@@ -50,8 +50,8 @@ fn bind_loopback_vsock() -> Option<VsockListener> {
                 Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENODEV | libc::EOPNOTSUPP)
             ) =>
         {
-            if std::env::var_os("WIRE_REQUIRE_VSOCK").is_some() {
-                panic!("vsock_loopback is required when WIRE_REQUIRE_VSOCK is set: {err}");
+            if std::env::var_os("REQUIRE_VSOCK").is_some() {
+                panic!("vsock_loopback is required when REQUIRE_VSOCK is set: {err}");
             }
             // Skip gracefully on kernels without vsock_loopback loaded.
             None

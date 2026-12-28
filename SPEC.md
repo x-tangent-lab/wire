@@ -125,7 +125,7 @@ Root command driven by `clic` 2.0 (`#[derive(Clic)]`, `overrides = "both"`).
 - `crates/wire/src/main.rs`: `wire` CLI via `clic` (`Verbosity`, `Format`, `-d`/`--drain`, `--control`, `SIGHUP` config-file reload, hot-swappable routes, shortened CLI remaps `-l`/`-t`/`-p`/`-w`/`--f.*`, `workers`, `source`, `mode`, `keepalive`, `max_duration`, `max_bytes`, `vsock://`).
 - `crates/wire/src/output.rs`: CLI-only bounded non-blocking stdout event writer thread with drop counting and bounded shutdown flush.
 - `crates/wire/src/control.rs`: CLI-only non-blocking multiplexed owner-only (`0o600`) Unix control socket server and line protocol for `add`, `drop`, `list`, and `stats`.
-- `crates/wire/tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs` (enforcing `vsock_loopback` when `WIRE_REQUIRE_VSOCK` is set), `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs`, `support/mod.rs`, `trial/mod.rs`.
+- `crates/wire/tests/`: `tcp.rs`, `unix.rs`, `udp.rs`, `vsock.rs` (enforcing `vsock_loopback` when `REQUIRE_VSOCK` is set), `bridge.rs`, `command.rs`, `stress.rs`, `bench.rs`, `support/mod.rs`, `trial/mod.rs`.
 - `ci.cimple`, `.github/workflows/ci.yml`, `.github/actions/install-cimple/action.yml`, `deny.toml`: pinned public `cimple`-driven GitHub-hosted CI pipeline covering formatting, `cargo-deny`, `clippy`, `rustdoc`, unit/doc/integration tests, `x86_64-unknown-linux-musl`, `cargo package`, release tests, heavy stress scenarios, and release benchmarks.
 
 ## Decisions

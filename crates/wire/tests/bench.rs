@@ -403,7 +403,7 @@ fn bench_unix_and_vsock_throughput() {
         "Unix -> TCP splice regressed: {gib_s:.2} GiB/s"
     );
 
-    // vsock -> TCP (256 MiB, required when `WIRE_REQUIRE_VSOCK` is set, skipped if kernel lacks vsock_loopback)
+    // vsock -> TCP (256 MiB, required when `REQUIRE_VSOCK` is set, skipped if kernel lacks vsock_loopback)
     match vsock::VsockListener::bind(vsock::Addr::new(vsock::CID_LOCAL, vsock::PORT_ANY)) {
         Ok(vlistener) => {
             let vaddr = vlistener.local_addr().unwrap();
@@ -443,8 +443,8 @@ fn bench_unix_and_vsock_throughput() {
                 "vsock -> TCP splice regressed: {gib_s:.2} GiB/s"
             );
         }
-        Err(err) if env::var_os("WIRE_REQUIRE_VSOCK").is_some() => {
-            panic!("vsock_loopback is required when WIRE_REQUIRE_VSOCK is set: {err}");
+        Err(err) if env::var_os("REQUIRE_VSOCK").is_some() => {
+            panic!("vsock_loopback is required when REQUIRE_VSOCK is set: {err}");
         }
         Err(_) => {}
     }
