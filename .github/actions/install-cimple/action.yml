@@ -1,0 +1,25 @@
+# Installs the pinned public `cimple` Linux musl release binary, verifying its
+# exact SHA-256 digest before placing it on PATH.
+name: Install pinned cimple release
+description: Download, verify, and put the pinned public cimple CLI on PATH.
+
+runs:
+  using: composite
+  steps:
+    - name: Download and verify pinned cimple binary
+      shell: bash
+      env:
+        CIMPLE_VERSION: v0.1.0
+        CIMPLE_LINUX_SHA256: d728b9b4cac6a01c7e36be1fd96e6aebe3c52baa24490ff243ca81eb5b79264a
+      run: |
+        set -euo pipefail
+        target="x86_64-unknown-linux-musl"
+        archive="cimple-${CIMPLE_VERSION}-${target}.tar.gz"
+        url="https://github.com/x-tangent-lab/cimple/releases/download/${CIMPLE_VERSION}/${archive}"
+        bin_dir="${RUNNER_TEMP}/cimple-${CIMPLE_VERSION}"
+        mkdir -p "${bin_dir}"
+        curl -fsSL "${url}" -o "${bin_dir}/${archive}"
+        printf '%s  %s\n' "${CIMPLE_LINUX_SHA256}" "${bin_dir}/${archive}" | sha256sum -c -
+        tar -xzf "${bin_dir}/${archive}" -C "${bin_dir}"
+        echo "${bin_dir}/cimple-${CIMPLE_VERSION}-${target}" >> "${GITHUB_PATH}"
+        "${bin_dir}/cimple-${CIMPLE_VERSION}-${target}/cimple" --version

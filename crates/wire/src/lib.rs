@@ -1,4 +1,8 @@
 #![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("wire only supports Linux");
 
 mod bridge;
 mod copy;

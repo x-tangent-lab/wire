@@ -1,0 +1,48 @@
+[package]
+name = "x-tangent-lab-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-wire"
+readme = "README.md"
+keywords = ["socket", "proxy", "forward", "epoll", "splice"]
+categories = ["network-programming", "command-line-utilities"]
+description = "Serve a listening socket, and join each connection it accepts to another one."
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[lib]
+name = "wire"
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
+
+[features]
+default = []
+# The `wire` command, which carries the connections of one address to
+# another as its configuration files, environment variables, and CLI arguments say.
+command = ["dep:clic"]
+
+[[bin]]
+name = "wire"
+path = "src/main.rs"
+required-features = ["command"]
+# The documentation of the crate is that of its library.
+doc = false
+
+[[test]]
+name = "command"
+required-features = ["command"]
+
+[dependencies]
+clic = { workspace = true, features = ["derive", "toml", "json", "completions"], optional = true }
+libc = { workspace = true }
+rustix = { workspace = true, features = ["event", "pipe"] }
