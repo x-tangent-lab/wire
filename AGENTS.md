@@ -10,7 +10,7 @@ These are the owner's rules. They come before any preference of yours.
 
 ## A library and a command, with a scope
 
-- The repository holds one crate with a stated scope: an independent library, and the command `wire`. It holds no logic that belongs to another scope.
+- The repository uses a virtual Cargo workspace under `crates/` (`crates/wire/` -> `x-tangent-lab-wire`, library name `wire`, optional binary `wire` behind `--features command`). It holds no logic that belongs to another scope.
 - The command does the job from configuration files, environment variables, and CLI arguments via `clic`, holding what the library is given under the same names. It builds strictly on the library's public API and adds no transport capability the library lacks; CLI and daemon lifecycle (`SIGHUP` reload, `--control`, Unix socket file handling, stdout formatting) belong to the command.
 - It knows nothing of the projects that use it, and names none: not in its code, its comments, its messages, its README or its examples.
 - Each file states its scope at its top, and holds nothing that belongs to another file's scope.
