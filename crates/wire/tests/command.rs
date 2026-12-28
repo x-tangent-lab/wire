@@ -869,12 +869,23 @@ fn control_socket_supports_add_drop_list_stats_and_cleans_up() {
 }
 
 /// Waits until a Unix socket path exists on disk, failing after 5 seconds.
+/// Waits until a listening Unix socket accepts connections at `path` (up to 5 s).
+///
+/// Checking `path.exists()` alone can race the window between `bind()` and
+/// `listen()`, where BSD/macOS returns `ECONNREFUSED`.
 fn wait_for_path(path: &Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !path.exists() && std::time::Instant::now() < deadline {
+    loop {
+        if UnixStream::connect(path).is_ok() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "socket did not start listening at {}",
+            path.display()
+        );
         thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(path.exists(), "socket did not appear at {}", path.display());
 }
 
 /// Sends one control request and returns the first response line.

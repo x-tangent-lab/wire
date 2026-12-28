@@ -82,4 +82,4 @@ jobs:
           cargo clippy --workspace --locked --all-features --all-targets -- --deny warnings
           cargo doc --workspace --locked --no-deps
           cargo doc --workspace --locked --all-features --no-deps
-          cargo test --workspace --locked --all-features
+          cargo test --workspace --locked --all-features --no-fail-fast
