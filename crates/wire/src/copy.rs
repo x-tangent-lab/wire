@@ -390,6 +390,34 @@ mod tests {
         (a, b)
     }
 
+    fn raise_buf(stream: &UnixStream, bytes: libc::c_int) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `SO_SNDBUF`/`SO_RCVBUF` take a `c_int`.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const bytes).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const bytes).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    fn source_pair() -> (UnixStream, UnixStream) {
+        let (peer, end) = nonblocking_pair();
+        raise_buf(&peer, 64 * 1024);
+        raise_buf(&end, 64 * 1024);
+        (peer, end)
+    }
+
     #[test]
     fn enforces_exact_budget_across_prefix_and_transfer_for_both_paths() {
         #[cfg(target_os = "linux")]
@@ -433,7 +461,7 @@ mod tests {
     #[test]
     fn backpressure_spills_pending_and_eof_propagates_half_close() {
         let mut pump = Pump::new().unwrap();
-        let (mut src_peer, src) = nonblocking_pair();
+        let (mut src_peer, src) = source_pair();
         let (dst, mut dst_peer) = nonblocking_pair();
 
         // Fill dst's socket buffer so transfer hits backpressure and spills.
@@ -489,7 +517,7 @@ mod tests {
     #[test]
     fn fallback_handles_backpressure_mid_flush_budget_and_eof() {
         let mut pump = Pump::new().unwrap();
-        let (mut src_peer, src) = nonblocking_pair();
+        let (mut src_peer, src) = source_pair();
         let (dst, mut dst_peer) = nonblocking_pair();
 
         // Fill dst's buffer so fallback write hits WouldBlock and spills.
@@ -569,7 +597,7 @@ mod tests {
         let mut pump = Pump::new().unwrap();
 
         // Connection 1: destination peer closed before splice-out -> EPIPE -> Broken.
-        let (mut src1_peer, src1) = nonblocking_pair();
+        let (mut src1_peer, src1) = source_pair();
         let (dst1, dst1_peer) = nonblocking_pair();
         drop(dst1_peer);
         src1_peer.write_all(&vec![0xEEu8; 32 * 1024]).unwrap();

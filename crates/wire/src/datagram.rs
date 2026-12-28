@@ -639,9 +639,37 @@ unsafe fn write_local_address(message: &mut libc::msghdr, control: *mut Control,
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
+
+    fn wait_receive(batch: &mut RecvBatch, socket: &UdpSocket) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match batch.receive(socket) {
+                Ok(n) if n > 0 => return n,
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected receive error: {err}"),
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for datagram");
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_recv_into(batch: &mut ReplyBatch, socket: &UdpSocket) -> Range<usize> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match batch.recv_into(socket) {
+                Ok(range) if !range.is_empty() => return range,
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected reply recv_into error: {err}"),
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for reply");
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn pktinfo_round_trips_across_v4_loopbacks_and_v6() {
@@ -694,7 +722,7 @@ mod tests {
         let mut replies = ReplyBatch::new();
         for (idx, (payload, from, local_ip)) in got.iter().enumerate() {
             backend_tx.send(payload).unwrap();
-            let range = replies.recv_into(&backend_rx).unwrap();
+            let range = wait_recv_into(&mut replies, &backend_rx);
             assert_eq!(range.len(), 1);
             replies.commit(range.start, idx as u64 + 1, *from, *local_ip);
         }
@@ -721,7 +749,7 @@ mod tests {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6_port),
             )
             .unwrap();
-        let n = recv.receive(&v6).unwrap();
+        let n = wait_receive(&mut recv, &v6);
         assert_eq!(n, 1);
         let (data, _, to) = recv.get(0).unwrap();
         assert_eq!(data, b"v6");
@@ -748,7 +776,7 @@ mod tests {
         let mut batch = ReplyBatch::new();
         // Slot 0: mismatched family (IPv6 destination on IPv4 socket -> EAFNOSUPPORT).
         src.send(b"bad-dest").unwrap();
-        let r0 = batch.recv_into(&dst).unwrap();
+        let r0 = wait_recv_into(&mut batch, &dst);
         assert_eq!(r0.len(), 1);
         batch.commit(
             r0.start,
@@ -759,7 +787,7 @@ mod tests {
 
         // Slot 1: valid IPv4 sibling right after the failing entry.
         src.send(b"good-sibling").unwrap();
-        let r1 = batch.recv_into(&dst).unwrap();
+        let r1 = wait_recv_into(&mut batch, &dst);
         assert_eq!(r1.len(), 1);
         batch.commit(
             r1.start,
