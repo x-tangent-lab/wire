@@ -373,8 +373,11 @@ fn prepended_bytes_go_first_and_pre_join_timeouts_are_cleared() {
 
 /// Shrinks a socket's receive or send buffer so loopback tests hit real
 /// kernel backpressure without transferring tens of megabytes.
+///
+/// Uses 64 KiB (>= 4x macOS `lo0` 16 KiB MSS) so backpressure triggers
+/// reliably without TCP Silly Window Syndrome zero-window persist stalls.
 fn small_buffer(fd: std::os::fd::RawFd, option: libc::c_int) {
-    let size: libc::c_int = 16 * 1024;
+    let size: libc::c_int = 64 * 1024;
     // SAFETY: `SO_RCVBUF` and `SO_SNDBUF` take a `c_int`.
     let rc = unsafe {
         libc::setsockopt(
