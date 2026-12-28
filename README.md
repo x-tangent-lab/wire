@@ -1,164 +1,53 @@
 # wire
 
-Serve a socket, and join each connection that comes to it to another one, for TCP, Unix sockets, Linux `AF_VSOCK`, and UDP — or bridge any two already-open streams directly.
+[![CI](https://github.com/x-tangent-lab/wire/actions/workflows/ci.yml/badge.svg)](https://github.com/x-tangent-lab/wire/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-wire)](https://crates.io/crates/x-tangent-lab-wire)
+[![docs.rs](https://img.shields.io/docsrs/x-tangent-lab-wire)](https://docs.rs/x-tangent-lab-wire)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e)](https://github.com/x-tangent-lab/wire/blob/main/LICENSE-MIT)
 
-## Scope
+Serve a socket and join each connection to another — a protocol-agnostic L4 forwarding and stream-bridging library for TCP, Unix sockets, Linux `AF_VSOCK`, and UDP (`epoll` + `splice(2)` on Linux, `kqueue` on macOS), with an optional `wire` CLI daemon built on [`clic`](https://github.com/x-tangent-lab/clic).
 
-It carries a stream (over TCP, Unix domain sockets, or Linux `AF_VSOCK`) and the datagrams of UDP, with the same notions: a connection, a function of the caller that decides for each one, a limit on how many are carried at the same time, per-connection transport controls, live counters, graceful draining, and a stop that ends them all.
+![wire architecture](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/architecture.svg)
 
-**For all**
+## Install
 
-- Serve a socket it is given, in whatever network that socket lives, configured via `Config` on a single `epoll` loop per served socket and cached worker threads for callers' decision functions.
-- Give each new connection to a function of the caller, on a worker thread. The function decides: it joins the connection to another one, which it opens — handing both off immediately to the `epoll` loop — or it returns, which ends the connection.
-- Override quiet time (`idle`), set a hard lifetime ceiling (`max_duration`), or cap total cumulative bytes (`max_bytes`) per connection.
-- Report a structured `Ended` summary (`sent`, `received`, `duration`, `reason: EndReason`) once a joined connection ends via `on_end`, query live atomic counters (`stats()`), observe non-fatal operational events via `Config::on_event`, and evict individual active connections with `close(number)`.
-- Serve no more connections at the same time than `Config::max_connections` allows, and scale across CPU cores via `SO_REUSEPORT` (`tcp::bind_reuseport`, `udp::bind_reuseport`).
-- Stop immediately on `Drop`, or gracefully drain with `drain(timeout)` (closing listeners / refusing new sessions while letting active connections finish up to `timeout`), with a clonable `Handle` (`handle()`) to observe stats, close connections, or escalate an active drain to an immediate stop from another thread.
-
-**Streams** (`tcp`, `unix`, `vsock`, `Bridge`)
-
-- A connection is one that the listening socket accepts, of TCP, Unix domain socket, or `AF_VSOCK`. The function can read what it asks for and answer it before joining, and attach prefix bytes in either direction (`prepend` toward the destination, `prepend_to_client` back to the client) so protocol sniffers and routers stay zero-copy after handoff.
-- Any stream kind can be joined to any other: TCP ↔ Unix, TCP ↔ vsock, Unix ↔ vsock, or same-kind. `VsockListener` and `VsockStream` support `From<OwnedFd>`/`Into<OwnedFd>` (and `VsockStream::try_clone`).
-- A standalone `Bridge` wires any two already-open `Stream`s directly on its own `epoll` + `splice(2)` loop without owning a listener (returning typed `JoinError` with `JoinErrorKind::Full` / `Closed` and both untouched streams if refused).
-- Joined, bytes flow both ways on the `epoll` loop using Linux `splice(2)` through one reusable pipe per loop (zero userspace copies on the normal path), until both sides finish sending, one breaks, or a limit (`idle`, `max_duration`, `max_bytes`) elapses. Optional `Keepalive` detects silently dead TCP peers.
-- A client that comes while as many connections are open as allowed waits.
-
-**UDP** (`udp`)
-
-- UDP has no connections, so one is made of all the datagrams that one sender writes to one address of the socket. It starts with the first of them, received in batches via `recvmmsg(2)`.
-- The decision function can inspect the sender's address (`from`), the local address the datagram arrived on (`to`), and the bytes of the first datagram (`first`).
-- Joined, each datagram of the sender goes on through a socket of the connection's own, and answers from destination sockets are batched via `recvmmsg(2)` and sent back to senders via `sendmmsg(2)` on the `epoll` loop, leaving from the address the sender wrote to (`IP_PKTINFO` / `IPV6_RECVPKTINFO`).
-- What the sender writes before its connection is joined is kept, up to 64 datagrams, and goes on first in arrival order.
-- Asynchronous ICMP errors (`ConnectionRefused`, `HostUnreachable`, `NetworkUnreachable`, `EMSGSIZE`) end nothing.
-- UDP allows a datagram to be lost, and these are: the ones of a sender that comes while as many connections are open as allowed, those that would exceed `max_bytes`, and the ones that cannot be sent on at once.
-
-## What it does not do
-
-- Open the other connection, or decide where it leads. The caller's function does.
-- Parse protocols, terminate TLS, or rewrite what a connection carries.
-- Carry what is none of these, such as the datagrams of a Unix socket.
-- Make or remove the file of a Unix socket in the library. The caller listens there, and gives the socket.
-
-## What it must not know
-
-Proxies, sandboxes, or anything of a project that uses it. A caller gives it a socket and a function. Where the socket lives and what the function decides is the caller's business.
-
-## The command
-
-The crate is a library, and an optional command (`--features command`) that does the plain case from configuration files (`.toml` or `.json` via `-c`/`--config`), `WIRE_*` environment variables, and CLI arguments, powered by `clic` 2.0. It listens at each address that the configuration names, carries each connection to the address named for it, supports `SIGHUP` config-file reload and an optional `--control` Unix socket, and shuts down cleanly on `SIGINT`/`SIGTERM`.
-
-```text
-wire -l 127.0.0.1:8080 -t 127.0.0.1:9000
-wire -l 127.0.0.1:5353 -t 1.1.1.1:53 -p udp -w 4 --idle 30s
-wire -c forward.toml
-wire -c forward.toml --f.web.to=127.0.0.1:9000
-wire -c forward.toml --format json -d 5s
-wire -c forward.toml --unset forwards.web --print-config
+```toml
+[dependencies]
+wire = { package = "x-tangent-lab-wire", version = "0.1.0" }
 ```
 
-See `SPEC.md` or `wire --help` for the complete list of global options, `[forwards.<name>]` keys, `SIGHUP` reload rules, and `--control` protocol commands.
-
-**What it prints (`--format text`)**
-
-```text
-listening on 127.0.0.1:8080
-listening on 127.0.0.1:5353/udp
-127.0.0.1:8080 1 joined
-127.0.0.1:8080 1 ended sent 78 received 890
-127.0.0.1:5353/udp 1 joined
-127.0.0.1:8080 2 unreachable: Connection refused (os error 111)
+```bash
+cargo install x-tangent-lab-wire --features command
 ```
 
-**In a build**, the default crate is the library alone, depending only on `libc` and `rustix`. Enabling feature `command` (e.g. `cargo build --features command` or `cargo install --features command`) builds the `wire` binary using `clic` 2.0 (zero-`serde`) and `humantime`.
+Prebuilt Linux (`x86_64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`) CLI binaries are attached to [GitHub Releases](https://github.com/x-tangent-lab/wire/releases). Supports Linux and macOS (`AF_VSOCK` is Linux-only).
 
-## Requirements
+## Quick Start
 
-Linux (`epoll`, `splice`, `eventfd`, `signalfd`, `recvmmsg`, `sendmmsg`, `SO_REUSEPORT`, `AF_VSOCK`, `IP_PKTINFO`, `IPV6_RECVPKTINFO`).
+`cargo test --doc` runs the Rust examples below.
 
-## Examples
+### Forward TCP, Unix, and UDP ports
 
-The first example is a file, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. The second is code alone, since a file cannot say it. `cargo test` runs the code of both, and not the file and the commands of the first.
-
-The servers are on the loopback, so the examples need no internet. The commands use `python3` for the servers and `curl` for a client.
-
-### Forward ports of TCP and of UDP, and to a Unix socket
+Describe static forwards in `forward.toml` (relative Unix paths resolve from the config file's directory):
 
 ```toml
 # forward.toml
-# Port 8739 of this machine leads to the web server on port 8741.
 [forwards.web]
 listen = "127.0.0.1:8739"
 to = "127.0.0.1:8741"
 
-# Port 8751 leads to a Unix socket. A path that does not start at the root
-# starts at the folder of this file.
 [forwards.socket]
 listen = "127.0.0.1:8751"
 to = "./served.sock"
 ```
 
-Two more servers: one on that Unix socket, which answers each connection as a web server does, and one for UDP, which sends each datagram back in upper case. Then a sender of UDP, which asks until it is answered.
-
-```python
-# served.py
-import socket
-
-server = socket.socket(socket.AF_UNIX)
-server.bind("served.sock")
-server.listen()
-while True:
-    connection, _ = server.accept()
-    connection.recv(4096)
-    connection.sendall(b"HTTP/1.0 200 OK\r\n\r\nfrom the socket\n")
-    connection.close()
-```
-
-```python
-# shout.py
-import socket
-
-server = socket.socket(type=socket.SOCK_DGRAM)
-server.bind(("127.0.0.1", 8747))
-while True:
-    datagram, sender = server.recvfrom(65536)
-    server.sendto(datagram.upper(), sender)
-```
-
-```python
-# ask.py
-import socket
-
-sender = socket.socket(type=socket.SOCK_DGRAM)
-sender.settimeout(0.2)
-while True:
-    try:
-        sender.sendto(b"ping", ("127.0.0.1", 8745))
-        print(sender.recv(65536).decode())
-        break
-    except OSError:
-        pass
-```
-
-The forward for UDP is not in the file: CLI overrides add it after `-c forward.toml`. The command says where each forward listens, in the order of their names, and the pages are asked for again until they come.
+Add an extra UDP forward on the command line via the `f.<name>.*` shortcut:
 
 ```console
-$ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & web=$!
-$ python3 served.py & socket=$!
-$ python3 shout.py & datagrams=$!
-$ until [ -S served.sock ]; do sleep 0.1; done
-$ wire -c forward.toml f.udp.listen=127.0.0.1:8745 f.udp.to=127.0.0.1:8747 f.udp.protocol=udp > forward.log & forward=$!
-$ until curl -sf -o page.html http://127.0.0.1:8739/; do sleep 0.1; done
-$ grep -c "Directory listing" page.html
-2
-$ until curl -sf http://127.0.0.1:8751/; do sleep 0.1; done
-from the socket
-$ python3 ask.py
-PING
-$ grep listening forward.log
+$ wire -c forward.toml f.udp.listen=127.0.0.1:8745 f.udp.to=127.0.0.1:8747 f.udp.protocol=udp
 listening on 127.0.0.1:8751
 listening on 127.0.0.1:8745/udp
 listening on 127.0.0.1:8739
-$ kill $web $socket $datagrams $forward
 ```
 
 <details>
@@ -170,12 +59,11 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
-use std::time::Duration;
 
 use wire::{Config, tcp, udp};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // A web server stands here for a server that greets whoever connects.
+    // A TCP server that greets whoever connects.
     let server = TcpListener::bind("127.0.0.1:0")?;
     let greeter = server.local_addr()?;
     thread::spawn(move || {
@@ -183,8 +71,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             let _ = connection.write_all(b"hello from the server\n");
         }
     });
-    // A server on a Unix socket, which sends back what it is sent.
+    // A Unix socket server that echoes what it receives.
     let path = std::env::temp_dir().join(format!("wire-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
     let server = UnixListener::bind(&path)?;
     thread::spawn(move || {
         for connection in server.incoming() {
@@ -194,7 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let _ = connection.write_all(&sent);
         }
     });
-    // A server of UDP that sends each datagram back in upper case.
+    // A UDP server that replies in upper case.
     let server = UdpSocket::bind("127.0.0.1:0")?;
     let shouter = server.local_addr()?;
     thread::spawn(move || {
@@ -204,8 +93,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    // A port of TCP whose connections all go to the first server. Up to 16
-    // of them are carried at the same time.
+    // Forward TCP -> TCP with up to 16 concurrent connections.
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let web = listener.local_addr()?;
     let _web = tcp::serve(
@@ -217,7 +105,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         },
     )?;
-    // A port of TCP whose connections are joined to the Unix socket.
+    // Cross-transport forward: TCP -> Unix stream.
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let socket = listener.local_addr()?;
     let to = path.clone();
@@ -230,9 +118,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         },
     )?;
-    // A port of UDP. Each of its senders is joined to the server of UDP
-    // through a socket of its own, with default 2-minute idle timeout (RFC 4787)
-    // and up to 1024 concurrent sessions.
+    // Forward UDP with default 2-minute idle timeout (RFC 4787) and IP_PKTINFO replies.
     let listener = UdpSocket::bind("127.0.0.1:0")?;
     let datagrams = listener.local_addr()?;
     let _datagrams = udp::serve(listener, Config::default(), move |connection| {
@@ -259,7 +145,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut answer = [0u8; 64];
     let (length, from) = sender.recv_from(&mut answer)?;
     assert_eq!(&answer[..length], b"PING");
-    // The answer comes from the port that the sender wrote to.
+    // Replies leave from the address the sender wrote to.
     assert_eq!(from, datagrams);
     Ok(())
 }
@@ -267,9 +153,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 </details>
 
-### Decide per connection, prepend sniffed bytes, and drain cleanly
+### Inspect a connection, prepend sniffed bytes, and drain cleanly
 
-Only the library does this: a function of the caller inspects the start of a connection, sets per-connection controls, and hands off to the `epoll` loop. UDP has the same (`from()`, `to()`, `first()`).
+Only the library does this: a synchronous callback on a cached worker inspects leading bytes, attaches per-connection limits, and hands both sockets off to the event loop. UDP exposes the equivalent via `from()`, `to()`, and `first()`.
 
 <details>
 <summary>With the library</summary>
@@ -283,7 +169,7 @@ use std::thread;
 use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // A server that sends back what it receives.
+    // A server that echoes what it receives.
     let server = TcpListener::bind("127.0.0.1:0")?;
     let served = server.local_addr()?;
     thread::spawn(move || {
@@ -292,9 +178,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    // A client starts with a six-byte header. Connections carrying `hello:`
-    // are joined with that prefix passed through untouched, per-connection
-    // limits applied, and an `Ended` summary reported via `on_end`. Others close.
+    // Accept only clients starting with `hello:`, replay the sniffed prefix via
+    // `prepend`, apply per-connection `idle` and `max_bytes`, and record `Ended`.
     let (teller, carried) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?;
@@ -321,23 +206,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
     )?;
 
-    // The first client does not send the expected prefix.
+    // First client fails the check and closes immediately.
     let mut client = TcpStream::connect(port)?;
     client.write_all(b"sesame")?;
     let mut answer = String::new();
     client.read_to_string(&mut answer)?;
     assert_eq!(answer, "");
 
-    // The second one does; the prefix and what follows both reach the server.
+    // Second client passes; the sniffed prefix and trailing payload both arrive.
     let mut client = TcpStream::connect(port)?;
     client.write_all(b"hello:ping")?;
     client.shutdown(Shutdown::Write)?;
     client.read_to_string(&mut answer)?;
     assert_eq!(answer, "hello:ping");
-    // Connection 2 carried ten bytes each way and ended cleanly at EOF.
     assert_eq!(carried.recv()?, (2, 10, 10, wire::EndReason::Eof));
 
-    // Gracefully drain and inspect final counters.
+    // Gracefully drain and inspect final atomic counters.
     let stats = serving.drain(Some(Duration::from_secs(1)));
     assert_eq!(stats.accepted, 2);
     assert_eq!(stats.joined, 1);
@@ -347,3 +231,51 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 </details>
+
+## Scope
+
+- **Unified L4 serving & bridging:** serve `TcpListener`, `UnixListener`, Linux `vsock::VsockListener`, or `UdpSocket`, or bridge any two already-open `Stream`s directly via `Bridge` — any stream kind joins seamlessly to any other (`TCP ↔ Unix ↔ vsock`).
+- **O(1) event-loop data plane:** one non-blocking event loop per served socket (`epoll` + shared-pipe `splice(2)` + `recvmmsg`/`sendmmsg` on Linux; `kqueue` + shared scratch buffer + `recvmsg`/`sendmsg` on macOS), cached decision workers with panic recovery (`Config::on_event`), lazy-repush deadline heap, and `SO_REUSEPORT` multi-core scaling (`tcp::bind_reuseport`, `udp::bind_reuseport`).
+- **Per-connection controls & lifecycle handles:** symmetric `prepend` / `prepend_to_client`, per-connection `idle`, `max_duration`, `max_bytes`, and TCP `Keepalive`, structured `Ended` summaries via `on_end`, live atomic `Stats`, single-connection `close(number)`, graceful `drain(timeout)`, immediate stop on `Drop`, and clonable thread-safe `Handle`s that can escalate an active drain.
+- **UDP `IP_PKTINFO` sessions:** sessions keyed by `(sender, local_ip)` so wildcard/multi-homed replies leave from the exact address the sender wrote to, 64-datagram pre-join arrival-order buffering, and resilience to asynchronous ICMP errors.
+- **Non-goals:** never opens destinations in the library, never parses protocols or terminates TLS, never carries Unix datagrams, and never creates/removes Unix socket files in the library.
+
+## Platform Support
+
+| Capability | Linux | macOS |
+| --- | --- | --- |
+| Multiplexer & wakeups | `epoll(7)` + `eventfd(2)` | `kqueue(2)` + non-blocking self-pipe |
+| Stream transfer | Shared-pipe `splice(2)` zero-copy (with `read`/`write` fallback) | Shared 64 KiB scratch buffer (`read`/`write`) |
+| UDP batching & source IP | `recvmmsg(2)` / `sendmmsg(2)` + `IP_PKTINFO` / `IPV6_RECVPKTINFO` | `recvmsg(2)` / `recv(2)` / `sendmsg(2)` + `IP_PKTINFO` / `IPV6_RECVPKTINFO` |
+| `TCP` / `Unix` / `UDP` / `Bridge` / `wire` CLI | Supported | Supported |
+| `AF_VSOCK` (`wire::vsock`) | Supported (`#[cfg(target_os = "linux")]`) | Not available (Linux kernel feature) |
+
+## Cargo Features
+
+| Feature | Default | Purpose |
+| --- | --- | --- |
+| *(default)* | On | Library only (`tcp`, `unix`, `vsock` on Linux, `udp`, `Bridge`), depending solely on `libc` and `rustix` |
+| `command` | Off | `wire` CLI binary powered by `x-tangent-lab-clic` (zero-`serde`), with TOML/JSON config files, `WIRE_*` env vars, `SIGHUP` reload, `--control` Unix socket, and text/NDJSON output |
+
+## The Command
+
+```bash
+wire -l 127.0.0.1:8080 -t 127.0.0.1:9000
+wire -l 127.0.0.1:5353 -t 1.1.1.1:53 -p udp -w 4 --idle 30s
+wire -c forward.toml --f.web.to=127.0.0.1:9000 --format json -d 5s
+wire -c forward.toml --control /run/wire.ctl
+```
+
+See [`docs/reference/cli-and-control.md`](https://github.com/x-tangent-lab/wire/blob/main/docs/reference/cli-and-control.md) or run `wire --help` for the complete flag list, `[forwards.<name>]` schema, `SIGHUP` reload rules, and `--control` protocol.
+
+## Documentation
+
+- **Documentation index & guide:** [`docs/README.md`](https://github.com/x-tangent-lab/wire/blob/main/docs/README.md), [`docs/guide.md`](https://github.com/x-tangent-lab/wire/blob/main/docs/guide.md)
+- **Normative specification & ADRs:** [`docs/spec.md`](https://github.com/x-tangent-lab/wire/blob/main/docs/spec.md), [`docs/adr/`](https://github.com/x-tangent-lab/wire/blob/main/docs/adr)
+- **CLI & control-socket reference:** [`docs/reference/cli-and-control.md`](https://github.com/x-tangent-lab/wire/blob/main/docs/reference/cli-and-control.md)
+- **Agent-readable documentation:** [`llms.txt`](https://github.com/x-tangent-lab/wire/blob/main/llms.txt) and [`llms-full.txt`](https://github.com/x-tangent-lab/wire/blob/main/llms-full.txt)
+- **Changelog & security:** [`CHANGELOG.md`](https://github.com/x-tangent-lab/wire/blob/main/CHANGELOG.md), [`SECURITY.md`](https://github.com/x-tangent-lab/wire/blob/main/SECURITY.md)
+
+## Contributing & License
+
+`wire` welcomes bug reports and feature requests via GitHub Issues and does not accept external pull requests (see [`CONTRIBUTING.md`](https://github.com/x-tangent-lab/wire/blob/main/CONTRIBUTING.md)). Dual-licensed under [`MIT`](https://github.com/x-tangent-lab/wire/blob/main/LICENSE-MIT) or [`Apache-2.0`](https://github.com/x-tangent-lab/wire/blob/main/LICENSE-APACHE).

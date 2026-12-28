@@ -1,0 +1,26 @@
+# wire
+
+> Protocol-agnostic L4 socket-forwarding and stream-bridging Rust library (`x-tangent-lab-wire` -> `use wire`) for TCP, Unix sockets, Linux `AF_VSOCK`, and UDP (`epoll` + `splice(2)` on Linux, `kqueue` on macOS), with an optional `wire` CLI daemon (`--features command`) built on `x-tangent-lab-clic`.
+
+## Core Documentation
+
+- [README.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/README.md): Scope, install snippets, architecture diagram, quick start, platform support matrix, Cargo features, and CLI summary.
+- [docs/README.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/README.md): Documentation index across guide, normative specification, CLI/control reference, and ADRs.
+- [docs/guide.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/guide.md): Decision guide and cookbook recipes for TCP, Unix, Linux `AF_VSOCK`, UDP, `Bridge`, `Handle`/`drain`, `SO_REUSEPORT`, and the `wire` CLI.
+- [docs/spec.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/spec.md): Normative specification covering the Rust library API, event loop, transfer semantics, optional `wire` command, and repository layout.
+- [docs/reference/cli-and-control.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/reference/cli-and-control.md): Complete `wire` CLI flags, shortcuts, `[forwards.<name>]` schema, text/NDJSON output events, `SIGHUP` reload matrix, `--control` Unix socket protocol, signals, and exit codes.
+- [llms-full.txt](https://raw.githubusercontent.com/x-tangent-lab/wire/main/llms-full.txt): Single-file concatenated documentation bundle.
+
+## Architecture Decision Records
+
+- [docs/adr/0001-single-event-loop-and-splice-data-plane.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/adr/0001-single-event-loop-and-splice-data-plane.md): Single-thread `epoll`/`kqueue` event loop per served socket, Linux `splice(2)` zero-copy pump with macOS scratch-buffer parity, and lazy-repush deadline heap.
+- [docs/adr/0002-transport-agnostic-control-plane-and-handles.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/adr/0002-transport-agnostic-control-plane-and-handles.md): Synchronous caller decision workers, protocol-agnostic `prepend`/`first` inspection, shared `PairPool` / standalone `Bridge`, and clonable `Handle`s.
+- [docs/adr/0003-udp-pktinfo-sessions-and-batched-io.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/adr/0003-udp-pktinfo-sessions-and-batched-io.md): `(sender, local_ip)` UDP sessions via `IP_PKTINFO`/`IPV6_RECVPKTINFO`, batched `recvmmsg`/`sendmmsg` on Linux and `recvmsg`/`sendmsg` on macOS, 64-datagram pre-join buffering, and ICMP resilience.
+- [docs/adr/0004-opt-in-clic-command-and-non-blocking-daemon.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/docs/adr/0004-opt-in-clic-command-and-non-blocking-daemon.md): Minimal `libc`+`rustix` library default, opt-in `--features command` CLI over `x-tangent-lab-clic`, bounded async stdout, atomic `SIGHUP` reload, and non-blocking `--control` multiplexing.
+
+## Project Policies & Releases
+
+- [CHANGELOG.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/CHANGELOG.md): Version history following Keep a Changelog and SemVer.
+- [CONTRIBUTING.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/CONTRIBUTING.md): Issues-only contribution policy (bug reports and feature proposals welcome; external pull requests closed).
+- [GOVERNANCE.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/GOVERNANCE.md): Maintainer authority, licensing, and SemVer/compatibility policy.
+- [SECURITY.md](https://raw.githubusercontent.com/x-tangent-lab/wire/main/SECURITY.md): Supported versions and private vulnerability reporting process.
