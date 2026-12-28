@@ -9,20 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "clic"
-version = "2.0.0"
-source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v2.0.0#2e0b839d38283c3588ec701ec6279f6776eb9c56"
-dependencies = [
- "clic-derive",
- "toml",
-]
-
-[[package]]
-name = "clic-derive"
-version = "2.0.0"
-source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v2.0.0#2e0b839d38283c3588ec701ec6279f6776eb9c56"
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -43,12 +29,6 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
-
-[[package]]
-name = "humantime"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "indexmap"
@@ -210,11 +190,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
-name = "wire"
-version = "1.1.1"
+name = "x-tangent-lab-clic"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "053e84c57163fbdd69082420d6e1bf763c23d40b833124b3ccfa9fe6f8c9c6b4"
 dependencies = [
- "clic",
- "humantime",
+ "toml",
+ "x-tangent-lab-clic-derive",
+ "x-tangent-lab-clic-syntax",
+]
+
+[[package]]
+name = "x-tangent-lab-clic-derive"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4271b2a639eda1a2623f102709c22692b29d3833ff789875d8070dba136eaefa"
+dependencies = [
+ "x-tangent-lab-clic-syntax",
+]
+
+[[package]]
+name = "x-tangent-lab-clic-syntax"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3d74a5548340ac73d3d64931ddebb573028a0472e8efdb16801ecaab5446953"
+
+[[package]]
+name = "x-tangent-lab-wire"
+version = "0.1.0"
+dependencies = [
  "libc",
  "rustix",
+ "x-tangent-lab-clic",
 ]

@@ -17,7 +17,7 @@ use std::path::Path;
 use clic::{Clic, Outcome, ParseOptions};
 use rustix::event::{PollFd, PollFlags};
 
-use crate::{DropOutcome, Forward, Manager, Serve, SocketFile, listen_at, validate_forward};
+use crate::{DropOutcome, Forward, Manager, Serve, SocketFile, Span, listen_at, validate_forward};
 
 /// Maximum length of a single control command line.
 const MAX_LINE: usize = 8192;
@@ -367,8 +367,8 @@ fn handle_drop(args: &[String], client_id: u64, manager: &mut Manager) -> Comman
                 "err unknown option `{arg}` (expected `drain=<duration>`)\n"
             ));
         };
-        match humantime::parse_duration(value) {
-            Ok(dur) => drain = Some(dur),
+        match value.parse::<Span>() {
+            Ok(span) => drain = Some(span.0),
             Err(err) => {
                 return CommandReply::Immediate(format!(
                     "err invalid `drain` duration `{value}`: {err}\n"
@@ -441,7 +441,7 @@ fn parse_forward(pairs: &[String]) -> Result<Forward, String> {
             .forwards
             .remove("x")
             .ok_or_else(|| "missing required keys `listen` and `to`".into()),
-        Outcome::Exit { .. } => Err("unexpected control arguments".into()),
+        _ => Err("unexpected control arguments".into()),
     }
 }
 

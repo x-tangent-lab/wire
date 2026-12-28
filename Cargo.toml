@@ -1,38 +1,19 @@
-[package]
-name = "wire"
-version = "1.1.1"
-edition = "2024"
-publish = false
-description = "Serve a listening socket, and join each connection it accepts to another one."
-
-# The crate is alone in its repository.
 [workspace]
+resolver = "3"
+members = [
+    "crates/wire",
+]
+default-members = ["crates/wire"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/x-tangent-lab/wire"
 
 # The one place for the version of each dependency.
 [workspace.dependencies]
-clic = { git = "ssh://git@github.com/x-tangent-lab/clic.git", tag = "v2.0.0", default-features = false }
-humantime = "2.4.0"
+clic = { package = "x-tangent-lab-clic", version = "0.1.2", default-features = false }
 libc = "0.2.191"
 rustix = "1.1.6"
-
-[features]
-default = []
-# The `wire` command, which carries the connections of one address to
-# another as its configuration files, environment variables, and CLI arguments say.
-command = ["dep:clic", "dep:humantime"]
-
-[[bin]]
-name = "wire"
-required-features = ["command"]
-# The documentation of the crate is that of its library.
-doc = false
-
-[[test]]
-name = "command"
-required-features = ["command"]
-
-[dependencies]
-clic = { workspace = true, features = ["derive", "toml", "json", "completions"], optional = true }
-humantime = { workspace = true, optional = true }
-libc = { workspace = true }
-rustix = { workspace = true, features = ["event", "pipe"] }

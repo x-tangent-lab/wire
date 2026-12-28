@@ -136,15 +136,70 @@ impl FromStr for FileMode {
 
 clic::impl_value_from_str!(FileMode, "octal mode");
 
-/// A human-readable duration, such as `"300ms"`, `"10s"`, or `"2m"`.
-#[derive(Clone, Copy)]
+/// A human-readable duration, such as `"300ms"`, `"10s"`, `"2m"`, or `"1h30m"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Span(pub(crate) Duration);
 
 impl FromStr for Span {
-    type Err = humantime::DurationError;
+    type Err = String;
 
     fn from_str(text: &str) -> Result<Span, Self::Err> {
-        humantime::parse_duration(text).map(Span)
+        let mut rest = text.trim();
+        if rest.is_empty() {
+            return Err("empty duration (expected e.g. `300ms`, `10s`, or `2m`)".into());
+        }
+        let mut total = Duration::ZERO;
+        while !rest.is_empty() {
+            let digits_end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if digits_end == 0 {
+                return Err(format!(
+                    "`{text}` is not a valid duration (expected number and unit like `10s`)"
+                ));
+            }
+            let amount: u64 = rest[..digits_end]
+                .parse()
+                .map_err(|_| format!("duration `{text}` overflows"))?;
+            rest = rest[digits_end..].trim_start();
+            let unit_end = rest
+                .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
+                .unwrap_or(rest.len());
+            if unit_end == 0 {
+                return Err(format!(
+                    "`{text}` is missing a duration unit (expected `ns`, `us`, `ms`, `s`, `m`, `h`, or `d`)"
+                ));
+            }
+            let unit = &rest[..unit_end];
+            let part = match unit {
+                "ns" | "nsec" | "nsecs" => Duration::from_nanos(amount),
+                "us" | "µs" | "μs" | "usec" | "usecs" => Duration::from_micros(amount),
+                "ms" | "msec" | "msecs" => Duration::from_millis(amount),
+                "s" | "sec" | "secs" => Duration::from_secs(amount),
+                "m" | "min" | "mins" => amount
+                    .checked_mul(60)
+                    .map(Duration::from_secs)
+                    .ok_or_else(|| format!("duration `{text}` overflows"))?,
+                "h" | "hr" | "hrs" | "hour" | "hours" => amount
+                    .checked_mul(3_600)
+                    .map(Duration::from_secs)
+                    .ok_or_else(|| format!("duration `{text}` overflows"))?,
+                "d" | "day" | "days" => amount
+                    .checked_mul(86_400)
+                    .map(Duration::from_secs)
+                    .ok_or_else(|| format!("duration `{text}` overflows"))?,
+                other => {
+                    return Err(format!(
+                        "unknown duration unit `{other}` in `{text}` (expected `ns`, `us`, `ms`, `s`, `m`, `h`, or `d`)"
+                    ));
+                }
+            };
+            total = total
+                .checked_add(part)
+                .ok_or_else(|| format!("duration `{text}` overflows"))?;
+            rest = rest[unit_end..].trim_start();
+        }
+        Ok(Span(total))
     }
 }
 
@@ -259,11 +314,12 @@ fn main() -> ExitCode {
         ParseOptions::default(),
     ) {
         Ok(Outcome::Run(parsed)) => parsed,
-        Ok(Outcome::Exit { stdout, code }) => {
+        Ok(Outcome::Exit { stdout, code, .. }) => {
             let _ = io::stdout().write_all(stdout.as_bytes());
             let _ = io::stdout().flush();
             return ExitCode::from(code);
         }
+        Ok(_) => return ExitCode::FAILURE,
         Err(error) => {
             eprintln!("wire: {error}");
             return ExitCode::from(error.exit_code());
@@ -620,7 +676,7 @@ impl Manager {
             ParseOptions::default(),
         )? {
             Outcome::Run(parsed) => parsed,
-            Outcome::Exit { .. } => return Ok(()),
+            _ => return Ok(()),
         };
         if parsed.value.forwards.is_empty() && !self.has_control {
             return Err("`forwards` must not be empty without `--control`".into());
@@ -1604,6 +1660,49 @@ fn read_signal(signals: &OwnedFd) -> Option<u32> {
             Ok(_) => return None,
             Err(Errno::INTR) => {}
             Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations_and_rejects_malformed_or_overflowing_spans() {
+        assert_eq!("0s".parse::<Span>().unwrap().0, Duration::ZERO);
+        assert_eq!(
+            "250ns".parse::<Span>().unwrap().0,
+            Duration::from_nanos(250)
+        );
+        assert_eq!("50us".parse::<Span>().unwrap().0, Duration::from_micros(50));
+        assert_eq!("50µs".parse::<Span>().unwrap().0, Duration::from_micros(50));
+        assert_eq!(
+            "300ms".parse::<Span>().unwrap().0,
+            Duration::from_millis(300)
+        );
+        assert_eq!("10s".parse::<Span>().unwrap().0, Duration::from_secs(10));
+        assert_eq!("2m".parse::<Span>().unwrap().0, Duration::from_secs(120));
+        assert_eq!(
+            "1h 30m 5s".parse::<Span>().unwrap().0,
+            Duration::from_secs(5405)
+        );
+        assert_eq!(
+            "1d2h500ms".parse::<Span>().unwrap().0,
+            Duration::from_secs(93_600) + Duration::from_millis(500)
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "10",
+            "s",
+            "-5s",
+            "10w",
+            "99999999999999999999s",
+            "18446744073709551615d",
+        ] {
+            assert!(bad.parse::<Span>().is_err(), "expected error for `{bad}`");
         }
     }
 }
