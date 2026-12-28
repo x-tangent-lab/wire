@@ -1247,11 +1247,16 @@ pub(crate) fn validate_forward(name: &str, forward: Forward) -> Result<Checked, 
         ));
     }
     #[cfg(not(target_os = "linux"))]
-    if matches!(
-        (&listen_place, &to_place),
-        (Place::Vsock(_), _) | (_, Place::Vsock(_))
-    ) {
-        return Err(wrong("vsock sockets are only supported on Linux".into()));
+    if let Place::Vsock(written) = &listen_place {
+        return Err(wrong(format!(
+            "`listen` is `{written}`: vsock sockets are only supported on Linux"
+        )));
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Place::Vsock(written) = &to_place {
+        return Err(wrong(format!(
+            "`to` is `{written}`: vsock sockets are only supported on Linux"
+        )));
     }
     if datagrams
         && matches!(
