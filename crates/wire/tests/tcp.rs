@@ -403,38 +403,41 @@ fn backpressured_stream_stays_alive_while_draining_and_counts_every_byte() {
     let payload: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let expected_len = payload.len();
     let slow_until = (expected_len * 3) / 4;
-    let quiet = Duration::from_millis(350);
+    let quiet = Duration::from_millis(450);
 
-    // Shrink the server's receive buffer before accept so the TCP receive
-    // window stays small and forces real backpressure in `wire`.
+    // Shrink the server's receive buffer before accept and again on the
+    // accepted socket before any payload bytes flow, so macOS `SB_AUTOSIZE`
+    // is disabled before data fills `so_rcv`.
     let server_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
     small_buffer(server_listener.as_raw_fd(), libc::SO_RCVBUF);
     let port = server_listener.local_addr().unwrap().port();
+    let (ready_tx, ready_rx) = mpsc::channel();
     let (server_tx, server_got) = mpsc::channel();
     thread::spawn(move || {
         let (mut connection, _) = server_listener.accept().unwrap();
         small_buffer(connection.as_raw_fd(), libc::SO_RCVBUF);
+        let _ = ready_tx.send(());
         let mut got = Vec::with_capacity(expected_len);
         let mut buf = [0u8; 32 * 1024];
-        let mut since_sleep = 0usize;
+        let mut pace_start: Option<Instant> = None;
         loop {
             let n = connection.read(&mut buf).unwrap();
             if n == 0 {
                 break;
             }
+            let start = *pace_start.get_or_insert_with(Instant::now);
             got.extend_from_slice(&buf[..n]);
-            // Pace the first three-quarters (~600 ms total > `quiet`), then
-            // drain the tail at full speed so kernel-buffered bytes never sit
-            // idle past `quiet` after `wire` finishes forwarding.
+            // Pace the first three-quarters (~720 ms total > `quiet`) against a
+            // wall-clock schedule so VM timer coalescing cannot accumulate
+            // drift, then drain the tail at full speed before replying.
             if got.len() < slow_until {
-                since_sleep += n;
-                while since_sleep >= 64 * 1024 {
-                    since_sleep -= 64 * 1024;
-                    thread::sleep(Duration::from_millis(25));
+                let target = start + Duration::from_millis((got.len() as u64 / (64 * 1024)) * 30);
+                if let Some(wait) = target.checked_duration_since(Instant::now()) {
+                    thread::sleep(wait);
                 }
             }
         }
-        connection.write_all(b"done").unwrap();
+        let _ = connection.write_all(b"done");
         let _ = server_tx.send(got);
     });
 
@@ -450,7 +453,7 @@ fn backpressured_stream_stays_alive_while_draining_and_counts_every_byte() {
             let teller = teller.clone();
             connection
                 .on_end(move |ended| {
-                    let _ = teller.send((ended.reason, ended.sent, ended.received));
+                    let _ = teller.send(ended);
                 })
                 .join(dest);
         },
@@ -458,19 +461,31 @@ fn backpressured_stream_stays_alive_while_draining_and_counts_every_byte() {
     .unwrap();
 
     let client = connect(address);
+    ready_rx.recv_timeout(PATIENCE).unwrap();
     let mut writer = client.try_clone().unwrap();
     let sent_payload = payload.clone();
-    let writing = thread::spawn(move || {
-        writer.write_all(&sent_payload).unwrap();
-        writer.shutdown(Shutdown::Write).unwrap();
+    let writing = thread::spawn(move || -> std::io::Result<()> {
+        writer.write_all(&sent_payload)?;
+        writer.shutdown(Shutdown::Write)
     });
 
-    assert_eq!(read_all(&client), "done");
-    writing.join().unwrap();
-    assert_eq!(server_got.recv_timeout(PATIENCE).unwrap(), payload);
+    let mut reply = String::new();
+    let read_res = (&client).read_to_string(&mut reply);
+    let write_res = writing.join().unwrap();
+    let ended = carried.recv_timeout(PATIENCE);
+    let got = server_got.recv_timeout(PATIENCE);
+    assert!(
+        read_res.is_ok() && reply == "done",
+        "unexpected client reply: read_res={read_res:?} reply={reply:?} write_res={write_res:?} ended={ended:?} server_len={:?}",
+        got.as_ref().map(Vec::len),
+    );
+    assert!(write_res.is_ok(), "writer failed: {write_res:?}");
+    assert_eq!(got.unwrap(), payload);
+    let ended = ended.unwrap();
     assert_eq!(
-        carried.recv_timeout(PATIENCE),
-        Ok((EndReason::Eof, payload.len() as u64, 4))
+        (ended.reason, ended.sent, ended.received),
+        (EndReason::Eof, payload.len() as u64, 4),
+        "ended={ended:?}"
     );
 }
 

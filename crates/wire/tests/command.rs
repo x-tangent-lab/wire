@@ -128,7 +128,7 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
     let file = format!(
         "[forwards.tcp]\nlisten = \"127.0.0.1:0\"\nto = \"{to}\"\n\n\
          [forwards.udp]\nlisten = \"127.0.0.1:0\"\nto = \"{datagrams_to}\"\n\
-         protocol = \"udp\"\nidle = \"300ms\"\n"
+         protocol = \"udp\"\nidle = \"600ms\"\n"
     );
     let forward = start("several", &file, &[]);
     let line = || forward.line().expect("a line");
@@ -148,7 +148,15 @@ fn it_serves_every_forward_of_its_file_and_tells_them_apart() {
         assert_eq!(&answer[..count], b"PING!");
     }
     assert_eq!(line(), format!("{datagrams} 1 joined"));
-    assert_eq!(line(), format!("{datagrams} 1 ended sent 8 received 10"));
+    let ended = line();
+    if ended != format!("{datagrams} 1 ended sent 8 received 10") {
+        let next1 = forward.line();
+        let next2 = forward.line();
+        panic!(
+            "unexpected udp line for sender {:?} -> {datagrams}: got={ended:?} next1={next1:?} next2={next2:?}",
+            sender.local_addr()
+        );
+    }
 
     assert_eq!(ping(from), "PING!");
     assert_eq!(line(), format!("{from} 1 joined"));
