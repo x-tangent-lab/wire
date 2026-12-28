@@ -167,15 +167,28 @@ fn serves_no_more_connections_at_once_than_it_may_and_all_of_them_in_the_end() {
     thread::spawn(move || {
         let open = Arc::new(AtomicUsize::new(0));
         for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
             let (open, most) = (Arc::clone(&open), Arc::clone(&counted));
+            most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             thread::spawn(move || {
-                most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                shout(connection.unwrap());
+                let mut buffer = [0u8; 64];
+                loop {
+                    let count = connection.read(&mut buffer).unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    connection
+                        .write_all(&buffer[..count].to_ascii_uppercase())
+                        .unwrap();
+                }
+                // Decrement before dropping `connection` so `wire` cannot see
+                // the server's FIN and open the next backend connection first.
                 open.fetch_sub(1, Ordering::SeqCst);
+                drop(connection);
             });
         }
     });
-    let (address, _serving) = serve(LOOPBACK, 3, move |connection| {
+    let (address, serving) = serve(LOOPBACK, 3, move |connection| {
         join(connection, port);
     });
     // Twenty clients come at once, and each stays long enough for the
@@ -190,6 +203,7 @@ fn serves_no_more_connections_at_once_than_it_may_and_all_of_them_in_the_end() {
             });
         }
     });
+    assert_eq!(serving.drain(Some(PATIENCE)).joined, 20);
     assert_eq!(most.load(Ordering::SeqCst), 3);
 }
 
@@ -381,8 +395,11 @@ fn small_buffer(fd: std::os::fd::RawFd, option: libc::c_int) {
 fn backpressured_stream_stays_alive_while_draining_and_counts_every_byte() {
     use std::os::fd::AsRawFd;
 
-    let payload: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
+    // Large enough to exceed both Linux and macOS loopback socket buffers so
+    // `wire` stays genuinely backpressured well past `quiet`.
+    let payload: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let expected_len = payload.len();
+    let slow_until = (expected_len * 3) / 4;
     let quiet = Duration::from_millis(350);
 
     // Shrink the server's receive buffer before accept so the TCP receive
@@ -393,15 +410,26 @@ fn backpressured_stream_stays_alive_while_draining_and_counts_every_byte() {
     let (server_tx, server_got) = mpsc::channel();
     thread::spawn(move || {
         let (mut connection, _) = server_listener.accept().unwrap();
+        small_buffer(connection.as_raw_fd(), libc::SO_RCVBUF);
         let mut got = Vec::with_capacity(expected_len);
         let mut buf = [0u8; 32 * 1024];
+        let mut since_sleep = 0usize;
         loop {
             let n = connection.read(&mut buf).unwrap();
             if n == 0 {
                 break;
             }
             got.extend_from_slice(&buf[..n]);
-            thread::sleep(Duration::from_millis(40));
+            // Pace the first three-quarters (~600 ms total > `quiet`), then
+            // drain the tail at full speed so kernel-buffered bytes never sit
+            // idle past `quiet` after `wire` finishes forwarding.
+            if got.len() < slow_until {
+                since_sleep += n;
+                while since_sleep >= 64 * 1024 {
+                    since_sleep -= 64 * 1024;
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
         }
         connection.write_all(b"done").unwrap();
         let _ = server_tx.send(got);
@@ -419,7 +447,7 @@ fn backpressured_stream_stays_alive_while_draining_and_counts_every_byte() {
             let teller = teller.clone();
             connection
                 .on_end(move |ended| {
-                    let _ = teller.send((ended.sent, ended.received));
+                    let _ = teller.send((ended.reason, ended.sent, ended.received));
                 })
                 .join(dest);
         },
@@ -439,7 +467,7 @@ fn backpressured_stream_stays_alive_while_draining_and_counts_every_byte() {
     assert_eq!(server_got.recv_timeout(PATIENCE).unwrap(), payload);
     assert_eq!(
         carried.recv_timeout(PATIENCE),
-        Ok((payload.len() as u64, 4))
+        Ok((EndReason::Eof, payload.len() as u64, 4))
     );
 }
 
